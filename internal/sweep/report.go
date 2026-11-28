@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ type WorkerReport struct {
 	CurrentTarget   string `json:"current_target"`
 	Greens          string `json:"greens"` // номера через пробел
 	Warns           string `json:"warns"`
+	Fails           string `json:"fails"`
 	Applied         string `json:"applied"` // применённая стратегия профиля или пусто
 }
 
@@ -201,24 +203,31 @@ func ReadReport(dir string, opts ReportOptions) (Report, error) {
 		if name == WorkerRKN {
 			w.Total *= len(strings.Split(row[4], ","))
 		}
+		var greenSet, warnSet, failSet map[int]struct{}
 		for _, p := range readTSV(filepath.Join(dir, progressFile(name))) {
 			if len(p) < 9 || !isPositiveInt(p[2]) {
 				continue
 			}
+			strat, _ := strconv.Atoi(p[2])
 			switch p[3] {
 			case TokenOK:
 				w.OK++
+				addIntSet(&greenSet, strat)
 			case TokenWarn, TokenUnknown:
 				w.Warn++
+				addIntSet(&warnSet, strat)
 			case TokenFail:
 				w.Fail++
+				addIntSet(&failSet, strat)
 			default:
 				continue
 			}
 			w.Completed++
 		}
 		best := readKV(filepath.Join(dir, bestFile(name)))
-		w.Greens, w.Warns = best["greens"], best["warns"]
+		w.Greens = firstNonEmpty(best["greens"], joinSortedSet(greenSet))
+		w.Warns = firstNonEmpty(best["warns"], joinSortedSet(warnSet))
+		w.Fails = firstNonEmpty(best["fails"], joinSortedSet(failSet))
 		if s, ok := winners[name]; ok {
 			w.Applied = strconv.Itoa(s)
 		}
@@ -298,6 +307,35 @@ func undash(s string) string {
 	return s
 }
 
+func firstNonEmpty(primary, fallback string) string {
+	if primary != "" {
+		return primary
+	}
+	return fallback
+}
+
+func addIntSet(m *map[int]struct{}, n int) {
+	if n <= 0 {
+		return
+	}
+	if *m == nil {
+		*m = make(map[int]struct{})
+	}
+	(*m)[n] = struct{}{}
+}
+
+func joinSortedSet(m map[int]struct{}) string {
+	if len(m) == 0 {
+		return ""
+	}
+	nums := make([]int, 0, len(m))
+	for k := range m {
+		nums = append(nums, k)
+	}
+	sort.Ints(nums)
+	return joinInts(nums)
+}
+
 func b2s(b bool) string {
 	if b {
 		return "1"
@@ -317,9 +355,9 @@ func (r Report) TSV() string {
 		if w.CurrentStrategy != nil {
 			cur = strconv.Itoa(*w.CurrentStrategy)
 		}
-		fmt.Fprintf(&b, "W\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(&b, "W\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			w.Name, cleanField(w.Label), w.Profile, w.Completed, w.Total, w.OK, w.Warn, w.Fail,
-			cur, dash(w.CurrentTarget), dash(w.Greens), dash(w.Warns), dash(w.Applied))
+			cur, dash(w.CurrentTarget), dash(w.Greens), dash(w.Warns), dash(w.Applied), dash(w.Fails))
 	}
 	for _, a := range r.Applied {
 		fmt.Fprintf(&b, "A\t%s\t%s\t%d\n", a.Kind, cleanField(a.Target), a.Strategy)
@@ -372,6 +410,9 @@ func readSavedReport(path string) (Report, bool) {
 				Name: r[1], Label: r[2], Profile: atoi(r[3]), Completed: atoi(r[4]), Total: atoi(r[5]),
 				OK: atoi(r[6]), Warn: atoi(r[7]), Fail: atoi(r[8]),
 				CurrentTarget: undash(r[10]), Greens: undash(r[11]), Warns: undash(r[12]), Applied: undash(r[13]),
+			}
+			if len(r) >= 15 {
+				w.Fails = undash(r[14])
 			}
 			if isPositiveInt(r[9]) {
 				n, _ := strconv.Atoi(r[9])
@@ -461,6 +502,9 @@ func (r Report) CLI() string {
 		}
 		if w.Warns != "" {
 			fmt.Fprintf(&b, "  Жёлтые стратегии: %s (не применяются автоматически)\n", w.Warns)
+		}
+		if w.Fails != "" {
+			fmt.Fprintf(&b, "  Красные стратегии: %s\n", w.Fails)
 		}
 	}
 	for _, a := range r.Applied {

@@ -86,18 +86,33 @@ func TestReadReport_Live(t *testing.T) {
 	}
 	yt, gv, rkn := rep.Workers[0], rep.Workers[1], rep.Workers[2]
 	if yt.Name != "yt" || yt.Label != "YouTube" || yt.Profile != 1 || yt.Total != 4 || yt.Completed != 3 ||
-		yt.OK != 1 || yt.Warn != 1 || yt.Fail != 1 || yt.Greens != "2" || yt.Warns != "3" || yt.Applied != "2" {
+		yt.OK != 1 || yt.Warn != 1 || yt.Fail != 1 || yt.Greens != "2" || yt.Warns != "3" || yt.Fails != "1" || yt.Applied != "2" {
 		t.Errorf("yt = %+v", yt)
 	}
 	// Текущая стратегия показывается только у активной фазы (yt), у yt файла current нет.
 	if yt.CurrentStrategy != nil || gv.CurrentStrategy != nil {
 		t.Errorf("current strategies: %v %v", yt.CurrentStrategy, gv.CurrentStrategy)
 	}
-	if !strings.Contains(gv.Label, "Media UNKNOWN: resolver_unavailable") || gv.Warn != 1 {
+	if !strings.Contains(gv.Label, "Media UNKNOWN: resolver_unavailable") || gv.Warn != 1 || gv.Warns != "1" {
 		t.Errorf("gv = %+v", gv)
 	}
 	if rkn.Profile != 3 || rkn.Total != 4 || rkn.Completed != 0 {
 		t.Errorf("rkn = %+v", rkn)
+	}
+
+	// Живой progress.rkn.tsv без best.rkn должен сразу отдавать greens/warns/fails.
+	writeFile(t, filepath.Join(dir, "progress.rkn.tsv"),
+		"1\ta.com\t10\tok\tok\tok\t65536\t0.5\tданные\n"+
+			"2\tb.org\t4\tfail\tfail\t-\t-\t-\tсбой\n"+
+			"3\tb.org\t7\twarn\tok\tfail\t100\t1.0\tтолько TLS 1.2\n"+
+			"4\ta.com\t2\tok\tok\tok\t65536\t0.4\tданные\n")
+	liveRKNRep, err := ReadReport(dir, ReportOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveRKN := liveRKNRep.Workers[2]
+	if liveRKN.Greens != "2 10" || liveRKN.Warns != "7" || liveRKN.Fails != "4" {
+		t.Errorf("live rkn splits = %+v", liveRKN)
 	}
 	if rep.Completed != 4 || rep.Total != 4+3+4 {
 		t.Errorf("totals %d/%d", rep.Completed, rep.Total)
@@ -181,7 +196,7 @@ func TestReport_JSONShape(t *testing.T) {
 		}
 	}
 	w := m["workers"].([]any)[0].(map[string]any)
-	for _, k := range []string{"name", "label", "profile", "completed", "total", "ok", "warn", "fail", "current_strategy", "current_target", "greens", "warns", "applied"} {
+	for _, k := range []string{"name", "label", "profile", "completed", "total", "ok", "warn", "fail", "current_strategy", "current_target", "greens", "warns", "fails", "applied"} {
 		if _, ok := w[k]; !ok {
 			t.Errorf("missing worker key %q", k)
 		}
@@ -212,8 +227,15 @@ func TestReport_TSVRoundTripAndSaved(t *testing.T) {
 	if saved.State != StateInterrupted {
 		t.Errorf("state = %s", saved.State)
 	}
-	if len(saved.Workers) != len(rep.Workers) || saved.Workers[0].Greens != "2" || saved.Workers[0].Applied != "2" {
+	if len(saved.Workers) != len(rep.Workers) || saved.Workers[0].Greens != "2" || saved.Workers[0].Fails != "1" || saved.Workers[0].Applied != "2" {
 		t.Errorf("saved workers = %+v", saved.Workers)
+	}
+
+	// Обратная совместимость со старым 14-колоночным форматом W в last-report.tsv.
+	legacyDir := t.TempDir()
+	writeFile(t, filepath.Join(legacyDir, "legacy.tsv"), "R\tdone\t0\t1\t2\tdefault\t-\t1\t1\tlive\nW\tyt\tYouTube\t1\t1\t1\t1\t0\t0\t-\t-\t2\t-\t2\n")
+	if legacy, ok := readSavedReport(filepath.Join(legacyDir, "legacy.tsv")); !ok || len(legacy.Workers) != 1 || legacy.Workers[0].Greens != "2" || legacy.Workers[0].Fails != "" {
+		t.Errorf("legacy 14-col W line = %+v %v", legacy, ok)
 	}
 	if saved.Completed != rep.Completed || saved.Total != rep.Total || saved.Started != rep.Started {
 		t.Errorf("saved totals: %+v", saved)

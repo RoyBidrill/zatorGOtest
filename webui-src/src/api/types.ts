@@ -266,6 +266,7 @@ export interface SupersweepPayload {
     current_target: string
     greens: string
     warns: string
+    fails?: string
     applied: string
   }[]
   applied: { kind: 'profile' | 'domain'; target: string; strategy: number }[]

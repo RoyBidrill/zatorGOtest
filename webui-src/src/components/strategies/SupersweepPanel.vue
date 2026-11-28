@@ -120,6 +120,7 @@ function valid(value: SupersweepPayload) {
     (value.error === undefined || text(value.error)) &&
     Array.isArray(value.workers) && value.workers.every((worker) => worker &&
       [worker.name, worker.label, worker.current_target, worker.greens, worker.warns, worker.applied].every(text) &&
+      (worker.fails === undefined || text(worker.fails)) &&
       [worker.profile, worker.completed, worker.total, worker.ok, worker.warn, worker.fail].every(count) &&
       strategy(worker.current_strategy)) &&
     Array.isArray(value.applied) && value.applied.every((row) => row &&
@@ -641,8 +642,9 @@ defineExpose({ refresh })
             <dl class="worker-dl">
               <div><dt>Стратегия</dt><dd class="mono">{{ worker.current_strategy ?? '-' }}</dd></div>
               <div><dt>Цель</dt><dd class="mono">{{ worker.current_target || '-' }}</dd></div>
-              <div><dt>Зелёные</dt><dd class="mono">{{ worker.greens || '-' }}</dd></div>
-              <div><dt>Жёлтые</dt><dd class="mono">{{ worker.warns || '-' }}</dd></div>
+              <div><dt>Зелёные</dt><dd class="mono" :class="{ ok: !!worker.greens }">{{ worker.greens || '-' }}</dd></div>
+              <div><dt>Жёлтые</dt><dd class="mono" :class="{ warn: !!worker.warns }">{{ worker.warns || '-' }}</dd></div>
+              <div><dt>Красные</dt><dd class="mono" :class="{ bad: !!worker.fails }">{{ worker.fails || '-' }}</dd></div>
               <div><dt>Применено</dt><dd class="mono">{{ worker.applied || '-' }}</dd></div>
             </dl>
           </article>
