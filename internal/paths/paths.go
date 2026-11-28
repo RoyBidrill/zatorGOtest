@@ -17,6 +17,8 @@ const (
 	EnvZatorRoot = "ZATOR_ROOT"
 	// EnvZapretRoot переопределяет корень zapret2.
 	EnvZapretRoot = "ZAPRET2_ROOT"
+	// EnvAutoLockedLive переопределяет путь к /tmp/auto_locked.tsv (для тестов).
+	EnvAutoLockedLive = "Z2R_AUTO_LOCKED_LIVE"
 
 	// ConfigFileName — имя файла конфигурации zator.
 	ConfigFileName = "zator.json"
@@ -60,7 +62,20 @@ type Paths struct {
 }
 
 // LiveAutoLockedTSV — активный файл auto-locks в tmpfs (пишет Lua).
-func LiveAutoLockedTSV() string { return "/tmp/auto_locked.tsv" }
+func LiveAutoLockedTSV() string {
+	if v := strings.TrimSpace(os.Getenv(EnvAutoLockedLive)); v != "" {
+		return v
+	}
+	return "/tmp/auto_locked.tsv"
+}
+
+// LiveAutoLockedReloadStamp — маркер-файл обновления auto_locked.tsv для Lua.
+func LiveAutoLockedReloadStamp() string {
+	if v := strings.TrimSpace(os.Getenv(EnvAutoLockedLive)); v != "" {
+		return v + ".reload"
+	}
+	return "/tmp/z2r-auto-locked.reload"
+}
 
 // New строит раскладку для заданных корней. Пустые значения заменяются
 // значениями по умолчанию.
@@ -116,6 +131,11 @@ func Default() Paths { return FromEnv() }
 // StateOrchestraDir возвращает каталог состояния orchestra.
 func (p Paths) StateOrchestraDir() string {
 	return filepath.Join(p.StateDir, "orchestra")
+}
+
+// AutoLockedDisabledFlag — файл-флаг отключения POP-автолоков профиля P2.
+func (p Paths) AutoLockedDisabledFlag() string {
+	return filepath.Join(p.StateOrchestraDir(), "auto_locked.disabled")
 }
 
 // GooglevideoHostsFile — список собранных FQDN googlevideo.

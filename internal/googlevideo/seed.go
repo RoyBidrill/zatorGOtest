@@ -3,6 +3,7 @@ package googlevideo
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -48,6 +49,8 @@ type SeederConfig struct {
 	RetryInterval time.Duration
 	// OnSeeded — после успешной записи (опционально: refresh ipv4/wssize).
 	OnSeeded func(hostKey string, strategy int)
+	// Enabled позволяет динамически отключать фоновый автоподбор (nil = включено).
+	Enabled func() bool
 }
 
 // Seeder — фоновый автопробой новых sn-*.
@@ -140,6 +143,27 @@ func (s *Seeder) loop(ctx context.Context) {
 	}
 }
 
+func (s *Seeder) isEnabled() bool {
+	return s != nil && (s.cfg.Enabled == nil || s.cfg.Enabled())
+}
+
+// SetEnabled обновляет статус seeder сразу при переключении тумблера POP-автолоков.
+func (s *Seeder) SetEnabled(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.setStatus(func(st *SeedStatus) {
+		if !enabled {
+			st.State = "disabled"
+			st.HostKey = ""
+			st.Strategy = 0
+			st.Pending = 0
+		} else if st.State == "disabled" {
+			st.State = "idle"
+		}
+	})
+}
+
 func (s *Seeder) loadLocks() []AutoLock {
 	live, _ := ParseAutoLockedTSV(s.cfg.LivePath)
 	backup, _ := ParseAutoLockedTSV(s.cfg.StatePath)
@@ -154,6 +178,10 @@ func (s *Seeder) loadLocks() []AutoLock {
 }
 
 func (s *Seeder) tick(ctx context.Context) {
+	if !s.isEnabled() {
+		s.SetEnabled(false)
+		return
+	}
 	if s.cfg.ListHosts == nil {
 		return
 	}
@@ -175,8 +203,16 @@ func (s *Seeder) tick(ctx context.Context) {
 
 	// 1) Transfer-seed без сети, если уже есть устойчивый majority.
 	if transfer, n := MostCommonStrategy(locks); n >= 2 {
+		now := time.Now()
 		for _, hk := range missing {
 			if ctx.Err() != nil {
+				return
+			}
+			if s.isDeferred(hk, now) {
+				continue
+			}
+			if !s.isEnabled() {
+				s.SetEnabled(false)
 				return
 			}
 			if err := s.commit(hk, transfer, SourceSeed); err != nil {
@@ -270,6 +306,10 @@ func (s *Seeder) probeBatch(ctx context.Context, hk, fqdn string, cands []int) {
 		})
 		return
 	}
+	if !s.isEnabled() {
+		s.SetEnabled(false)
+		return
+	}
 	if err := s.commit(hk, strategy, SourceLearned); err != nil {
 		s.setStatus(func(st *SeedStatus) {
 			st.State = "idle"
@@ -309,6 +349,29 @@ func (s *Seeder) markProbed(hostKey string) {
 	s.mu.Lock()
 	s.probed[hostKey] = time.Now()
 	s.mu.Unlock()
+}
+
+// DeferHosts откладывает повторный автоподбор указанных hostkey на RetryInterval.
+func (s *Seeder) DeferHosts(hostKeys ...string) {
+	if s == nil || len(hostKeys) == 0 {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, raw := range hostKeys {
+		hk := strings.ToLower(strings.TrimSpace(raw))
+		if hk != "" {
+			s.probed[hk] = now
+		}
+	}
+}
+
+func (s *Seeder) isDeferred(hk string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	last, ok := s.probed[hk]
+	return ok && now.Sub(last) < s.cfg.RetryInterval
 }
 
 func containsStrategy(strategies []int, value int) bool {

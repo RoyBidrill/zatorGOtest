@@ -330,6 +330,7 @@ export interface DomainsListPayload {
   collection?: string
   /** Per-SNI (sn-*) auto-locks for profile 2 */
   auto_locks?: GooglevideoAutoLock[]
+  auto_locks_enabled?: boolean
   seed?: GooglevideoSeedStatus
 }
 

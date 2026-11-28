@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -286,8 +287,9 @@ func (s *Server) googlevideoList(d listDef) (map[string]any, error) {
 	return map[string]any{
 		"list": d.name, "title": d.title, "description": d.description, "kind": d.kind,
 		"is_custom_rkn": false, "max_strategy": 0, "items": items,
-		"collection": s.app.GooglevideoCollectionStatus(),
-		"auto_locks": autoLocks,
+		"collection":         s.app.GooglevideoCollectionStatus(),
+		"auto_locks":         autoLocks,
+		"auto_locks_enabled": s.app.GooglevideoAutoLocksEnabled(),
 		"seed": map[string]any{
 			"state": seed.State, "host_key": seed.HostKey, "strategy": seed.Strategy,
 			"last_host": seed.LastHost, "last_strategy": seed.LastStrat,
@@ -318,6 +320,12 @@ func (s *Server) googlevideoAutoLocks() []map[string]any {
 	live, _ := googlevideo.ParseAutoLockedTSV(paths.LiveAutoLockedTSV())
 	backup, _ := googlevideo.ParseAutoLockedTSV(s.paths.AutoLockedTSV)
 	merged := googlevideo.FilterAskey(googlevideo.MergeAutoLocked(live, backup), "2")
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Host != merged[j].Host {
+			return merged[i].Host < merged[j].Host
+		}
+		return merged[i].Scope < merged[j].Scope
+	})
 	out := make([]map[string]any, 0, len(merged))
 	for _, l := range merged {
 		src := l.Source
@@ -633,6 +641,53 @@ func (s *Server) googlevideoAction(p params) (map[string]any, error) {
 			"ok": true, "status": res.Status, "count": res.Count, "generated": res.Generated,
 			"sni_hosts_added": sniAdded, "sni_resolved_ips": sniRes.Resolved, "local_ips": len(sniRes.LiveIPs),
 		}, nil
+	case "remove_auto_lock":
+		rawHost := p.Get("host")
+		if rawHost == "" {
+			rawHost = p.Get("domain")
+		}
+		host, ok := googlevideo.ValidAutoLockHostKey(rawHost)
+		if !ok {
+			return nil, errf(http.StatusBadRequest, "Некорректный POP-ключ автолока")
+		}
+		scope, err := scopeParam(p)
+		if err != nil {
+			return nil, err
+		}
+		removed, err := s.app.RemoveGooglevideoAutoLock(scope, host)
+		if err != nil {
+			return nil, errf(http.StatusInternalServerError, "Не удалось снять автолок: "+err.Error())
+		}
+		return map[string]any{"ok": true, "removed": removed}, nil
+	case "clear_auto_locks":
+		lockScope := ""
+		if raw := strings.TrimSpace(p.Get("lock_scope")); raw != "" {
+			sc := strings.ToLower(raw)
+			if !orchestra.ValidScope(sc) {
+				return nil, errf(http.StatusBadRequest, "Некорректный scope: "+raw)
+			}
+			lockScope = sc
+		}
+		removed, err := s.app.ClearGooglevideoAutoLocks(lockScope)
+		if err != nil {
+			return nil, errf(http.StatusInternalServerError, "Не удалось сбросить автолоки: "+err.Error())
+		}
+		return map[string]any{"ok": true, "removed": removed}, nil
+	case "set_auto_locks_enabled":
+		raw := strings.TrimSpace(p.Get("value"))
+		var enabled bool
+		switch strings.ToLower(raw) {
+		case "1", "true":
+			enabled = true
+		case "0", "false":
+			enabled = false
+		default:
+			return nil, errf(http.StatusBadRequest, "Некорректное значение: "+raw)
+		}
+		if err := s.app.SetGooglevideoAutoLocksEnabled(enabled); err != nil {
+			return nil, errf(http.StatusInternalServerError, "Не удалось переключить POP-автолоки: "+err.Error())
+		}
+		return map[string]any{"ok": true, "auto_locks_enabled": enabled}, nil
 	case "add":
 		host, ok := googlevideoNormalize(p.Get("domain"))
 		if !ok {

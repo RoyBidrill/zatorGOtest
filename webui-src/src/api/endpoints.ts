@@ -241,6 +241,19 @@ export const domains = {
   clear: (list: string, scope = 'default') => domainsPost({ list, action: 'clear', scope }),
   refresh: (list: string, scope = 'default') =>
     domainsPost({ list, action: 'refresh', scope }),
+  remove_auto_lock: (host: string, scope = 'default') =>
+    api<ApplyResult & { ok: boolean; removed?: boolean }>('/api/domains',
+      formBody({ list: 'googlevideo', action: 'remove_auto_lock', host, scope })),
+  clear_auto_locks: (lockScope = '') =>
+    api<ApplyResult & { ok: boolean; removed?: number }>('/api/domains',
+      formBody({
+        list: 'googlevideo',
+        action: 'clear_auto_locks',
+        ...(lockScope ? { lock_scope: lockScope } : {}),
+      })),
+  set_auto_locks_enabled: (enabled: boolean) =>
+    api<ApplyResult & { ok: boolean; auto_locks_enabled: boolean }>('/api/domains',
+      formBody({ list: 'googlevideo', action: 'set_auto_locks_enabled', value: enabled ? '1' : '0' })),
   check: (domain: string) =>
     api<ApplyResult>('/api/domains',
       formBody({ list: 'custom_rkn', action: 'check', domain })),

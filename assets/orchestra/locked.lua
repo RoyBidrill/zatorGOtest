@@ -30,6 +30,8 @@ local MODE_OVERRIDES = {}
 -- clonesize.tsv: «profile<TAB>байты» — максимальный размер клон-пакета профиля.
 local CLONESIZE_PATH = LOCKED_DIR .. "/clonesize.tsv"
 local CLONE_SIZES = {}
+local AUTO_LOCKED_DISABLED_PATH = LOCKED_DIR .. "/auto_locked.disabled"
+local AUTO_LOCKED_DISABLED = false
 
 local function trim(value)
   return (value:gsub("^%s+", ""):gsub("%s+$", ""))
@@ -244,6 +246,7 @@ local function load_locked_tables()
   CLIENT_SCOPE_SCOPED_LOCK_COUNT = 0
 
   if LOCKED_TEST_LINES then
+    AUTO_LOCKED_DISABLED = false
     load_locked_lines(LOCKED_TEST_LINES)
   else
     load_locked_file(LOCKED_PATH)
@@ -257,6 +260,13 @@ local function load_locked_tables()
     load_mode_override_file(MODE_OVERRIDE_PATH)
     CLONE_SIZES = {}
     load_clone_size_file(CLONESIZE_PATH)
+    local df = io.open(AUTO_LOCKED_DISABLED_PATH, "r")
+    if df then
+      df:close()
+      AUTO_LOCKED_DISABLED = true
+    else
+      AUTO_LOCKED_DISABLED = false
+    end
   end
 end
 
@@ -1242,9 +1252,12 @@ function circular_locked(ctx, desync)
   -- verified Go/Lua auto-locks; transfer seeds remain proposals, and an
   -- explicit per-host lock above keeps precedence. nil, not `not locked`: 0 is a lock.
   if locked == nil and base_profile == "2" and host and type(slm_get_verified_auto_locked) == "function" then
-    locked = slm_get_verified_auto_locked(base_profile, host, scope)
-    if locked then
-      DLOG("circular_locked: verified Googlevideo hostkey lock "..tostring(locked))
+    load_locked_tables()
+    if not AUTO_LOCKED_DISABLED then
+      locked = slm_get_verified_auto_locked(base_profile, host, scope)
+      if locked then
+        DLOG("circular_locked: verified Googlevideo hostkey lock "..tostring(locked))
+      end
     end
   end
   if locked == nil then

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/AloofLibra/zator/internal/googlevideo"
+	"github.com/AloofLibra/zator/internal/paths"
 )
 
 func domainItems(t *testing.T, e *env, list string) []map[string]any {
@@ -73,6 +74,116 @@ func TestDomainsGooglevideo(t *testing.T) {
 	wantOK(t, resp, out)
 	if len(domainItems(t, e, "googlevideo")) != 0 {
 		t.Fatal("expected empty")
+	}
+}
+
+func TestDomainsGooglevideoAutoLockRemoveAndClear(t *testing.T) {
+	livePath := filepath.Join(t.TempDir(), "auto_locked.tsv")
+	t.Setenv(paths.EnvAutoLockedLive, livePath)
+
+	e := newEnv(t, envOpts{})
+	rows := []googlevideo.AutoLock{
+		{Askey: "2", Scope: "default", Host: "sn-pop1", Strategy: 41, Source: googlevideo.SourceLearned},
+		{Askey: "2", Scope: "work", Host: "sn-pop1", Strategy: 16, Source: googlevideo.SourceSeed},
+		{Askey: "2", Scope: "default", Host: "sn-pop2", Strategy: 41, Source: googlevideo.SourceSeed},
+		{Askey: "tls", Scope: "default", Host: "example.com", Strategy: 5, Source: googlevideo.SourceLearned},
+	}
+	for _, r := range rows {
+		if err := googlevideo.UpsertAutoLock(e.app.Paths.AutoLockedTSV, r); err != nil {
+			t.Fatal(err)
+		}
+		if err := googlevideo.UpsertAutoLock(livePath, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	resp, out := e.post("/cgi-bin/domains.cgi", "list", "googlevideo", "action", "remove_auto_lock", "host", "../bad")
+	wantStatus(t, resp, http.StatusBadRequest)
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "googlevideo", "action", "remove_auto_lock", "host", "sn-pop1", "scope", "bad!")
+	wantStatus(t, resp, http.StatusBadRequest)
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "googlevideo", "action", "clear_auto_locks", "lock_scope", "bad!")
+	wantStatus(t, resp, http.StatusBadRequest)
+
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "googlevideo", "action", "remove_auto_lock", "host", "sn-pop1", "scope", "default")
+	wantOK(t, resp, out)
+	if out["removed"] != true {
+		t.Fatalf("expected removed=true, got %v", out["removed"])
+	}
+	stampRaw, err := os.ReadFile(paths.LiveAutoLockedReloadStamp())
+	if err != nil || !strings.HasPrefix(string(stampRaw), "replace:") {
+		t.Fatalf("expected replace reload stamp, got %q err=%v", string(stampRaw), err)
+	}
+
+	resp, gv := e.get("/cgi-bin/domains.cgi?list=googlevideo")
+	wantStatus(t, resp, http.StatusOK)
+	locks, _ := gv["auto_locks"].([]any)
+	if len(locks) != 2 {
+		t.Fatalf("expected 2 P2 auto_locks left (work sn-pop1, default sn-pop2), got %v", locks)
+	}
+
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "googlevideo", "action", "clear_auto_locks")
+	wantOK(t, resp, out)
+	if out["removed"] != float64(2) {
+		t.Fatalf("expected removed=2 hostkeys, got %v", out["removed"])
+	}
+
+	resp, gv = e.get("/cgi-bin/domains.cgi?list=googlevideo")
+	wantStatus(t, resp, http.StatusOK)
+	if locks, _ = gv["auto_locks"].([]any); len(locks) != 0 {
+		t.Fatalf("expected 0 P2 auto_locks after clear, got %v", locks)
+	}
+
+	// Не-P2 записи (askey=tls) в state/live файлах должны остаться нетронутыми.
+	for _, p := range []string{e.app.Paths.AutoLockedTSV, livePath} {
+		left, err := googlevideo.ParseAutoLockedTSV(p)
+		if err != nil || len(left) != 1 || left[0].Askey != "tls" || left[0].Host != "example.com" {
+			t.Fatalf("file %s corrupted after P2 clear: left=%+v err=%v", p, left, err)
+		}
+	}
+}
+
+func TestDomainsGooglevideoAutoLocksToggle(t *testing.T) {
+	e := newEnv(t, envOpts{})
+
+	resp, gv := e.get("/cgi-bin/domains.cgi?list=googlevideo")
+	wantStatus(t, resp, http.StatusOK)
+	if gv["auto_locks_enabled"] != true {
+		t.Fatalf("expected auto_locks_enabled=true by default, got %v", gv["auto_locks_enabled"])
+	}
+
+	resp, _ = e.post("/cgi-bin/domains.cgi", "list", "googlevideo", "action", "set_auto_locks_enabled", "value", "2")
+	wantStatus(t, resp, http.StatusBadRequest)
+
+	resp, out := e.post("/cgi-bin/domains.cgi", "list", "googlevideo", "action", "set_auto_locks_enabled", "value", "0")
+	wantOK(t, resp, out)
+	if out["auto_locks_enabled"] != false {
+		t.Fatalf("expected auto_locks_enabled=false, got %v", out["auto_locks_enabled"])
+	}
+	if _, err := os.Stat(e.app.Paths.AutoLockedDisabledFlag()); err != nil {
+		t.Fatalf("expected disabled flag file created, err=%v", err)
+	}
+
+	resp, gv = e.get("/cgi-bin/domains.cgi?list=googlevideo")
+	wantStatus(t, resp, http.StatusOK)
+	if gv["auto_locks_enabled"] != false {
+		t.Fatalf("expected auto_locks_enabled=false on GET, got %v", gv["auto_locks_enabled"])
+	}
+	if seed, _ := gv["seed"].(map[string]any); seed["state"] != "disabled" {
+		t.Fatalf("expected seed.state=disabled when auto_locks_enabled=false, got %v", gv["seed"])
+	}
+
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "googlevideo", "action", "set_auto_locks_enabled", "value", "1")
+	wantOK(t, resp, out)
+	if out["auto_locks_enabled"] != true {
+		t.Fatalf("expected auto_locks_enabled=true, got %v", out["auto_locks_enabled"])
+	}
+	if _, err := os.Stat(e.app.Paths.AutoLockedDisabledFlag()); !os.IsNotExist(err) {
+		t.Fatalf("expected disabled flag removed, err=%v", err)
+	}
+	resp, gv = e.get("/cgi-bin/domains.cgi?list=googlevideo")
+	wantStatus(t, resp, http.StatusOK)
+	if gv["auto_locks_enabled"] != true {
+		t.Fatalf("expected auto_locks_enabled=true on GET after re-enable, got %v", gv["auto_locks_enabled"])
 	}
 }
 

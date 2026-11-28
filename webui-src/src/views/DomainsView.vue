@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { domains } from '../api/endpoints'
-import type { DomainItem } from '../api/types'
+import type { DomainItem, GooglevideoAutoLock } from '../api/types'
 import { busyActive, busyButton, withBusy } from '../stores/busy'
 import {
   DOMAIN_LISTS, DOMAIN_META, MAIN_DOMAIN_LISTS, domainChecks, domainLists, domainsLoaded,
@@ -46,6 +46,26 @@ const meta = computed(() => DOMAIN_META[active.value])
 const hostlistAuto = computed(() => !!modeSettings.hostlist?.auto)
 const autoLocked = computed(() => hostlistAuto.value && (active.value === 'custom_rkn' || active.value === 'substring'))
 const scopeOptions = computed(() => scopes.value.scopes || ['default'])
+const autoLocksEnabled = computed(() => list.value?.auto_locks_enabled !== false)
+const popLockByKey = computed(() => {
+  const map = new Map<string, GooglevideoAutoLock>()
+  const locks = list.value?.auto_locks || []
+  for (const lock of locks) {
+    const prev = map.get(lock.host)
+    if (!prev) {
+      map.set(lock.host, lock)
+      continue
+    }
+    const lockConfirmed = lock.source !== 'seed'
+    const prevConfirmed = prev.source !== 'seed'
+    const lockScope = lock.scope === scope.value
+    const prevScope = prev.scope === scope.value
+    if ((lockConfirmed && !prevConfirmed) || (lockConfirmed === prevConfirmed && lockScope && !prevScope)) {
+      map.set(lock.host, lock)
+    }
+  }
+  return map
+})
 
 const pageSize = 100
 const filteredItems = computed(() => {
@@ -101,6 +121,23 @@ watch(list, (payload) => {
 
 function listCount(name: DomainListName): number {
   return domainLists[name]?.items?.length ?? 0
+}
+
+function rowPopLock(host: string): GooglevideoAutoLock | undefined {
+  const m = /^rr\d+---(sn-[a-z0-9-]+)\.googlevideo\.com$/i.exec(host)
+  return m ? popLockByKey.value.get(m[1].toLowerCase()) : undefined
+}
+
+function formatRelativeTime(ts?: number): string {
+  if (!ts || ts <= 0) return ''
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts)
+  if (diff < 60) return 'только что'
+  const mins = Math.floor(diff / 60)
+  if (mins < 60) return `${mins} мин назад`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return `${hours} ч назад`
+  const days = Math.floor(hours / 24)
+  return `${days} дн назад`
 }
 
 function go(name: DomainListName) {
@@ -270,6 +307,55 @@ async function clearAll() {
   }
 }
 
+async function removeAutoLock(lock: GooglevideoAutoLock) {
+  const sc = lock.scope || 'default'
+  try {
+    await withBusy(`pop-rm-${lock.host}:${sc}`, async () => {
+      const res = await domains.remove_auto_lock(lock.host, sc)
+      await refreshDomainList('googlevideo')
+      showToast(res.removed
+        ? `Привязка ${lock.host} (#${lock.strategy}) снята без перезапуска nfqws2`
+        : `Привязка ${lock.host} уже отсутствует`)
+    })
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  }
+}
+
+async function clearAllAutoLocks() {
+  const count = list.value?.auto_locks?.length ?? 0
+  const ok = await confirmDialog({
+    title: 'Сбросить все POP-автолоки?',
+    message: `Будут сняты все автоматические привязки стратегий (${count}) для профиля P2 в /tmp и state без перезапуска nfqws2.`,
+    danger: true,
+    confirmText: 'Сбросить все',
+  })
+  if (!ok) return
+  try {
+    await withBusy('pop-clear-all', async () => {
+      const res = await domains.clear_auto_locks()
+      await refreshDomainList('googlevideo')
+      showToast(`Сброшено POP-автолоков: ${res.removed ?? 0}`)
+    })
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  }
+}
+
+async function toggleAutoLocks(next: boolean) {
+  try {
+    await withBusy('pop-toggle', async () => {
+      await domains.set_auto_locks_enabled(next)
+      await refreshDomainList('googlevideo')
+      showToast(next
+        ? 'POP-автолоки включены (применятся в nfqws2 за несколько секунд без перезапуска)'
+        : 'POP-автолоки выключены (применятся в nfqws2 за несколько секунд без перезапуска)')
+    })
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  }
+}
+
 async function checkDomain(domain: string) {
   try {
     await withBusy(`domain-check-${domain}`, async () => {
@@ -350,31 +436,98 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
     </div>
 
     <section v-if="isGooglevideo" class="panel gv-strip">
-      <div class="gv-meta">
-        <span>Сбор CDN: <strong>{{ list?.collection || '-' }}</strong></span>
-        <span>
-          Seed:
-          <template v-if="list?.seed?.state === 'probing'">
-            <strong class="mono">probing {{ list.seed.host_key }} -> #{{ list.seed.strategy }}</strong>
-          </template>
-          <template v-else-if="list?.seed?.last_result">
-            <strong>{{ list.seed.state || 'idle' }}</strong>
-            · {{ list.seed.last_host }} #{{ list.seed.last_strategy }} = {{ list.seed.last_result }}
-            <span v-if="list.seed.pending"> · в очереди {{ list.seed.pending }}</span>
-          </template>
-          <template v-else><strong>{{ list?.seed?.state || '-' }}</strong></template>
-        </span>
+      <div class="gv-top">
+        <div class="gv-meta">
+          <span>Сбор CDN: <strong>{{ list?.collection || '-' }}</strong></span>
+          <span>
+            Seed:
+            <template v-if="list?.seed?.state === 'probing'">
+              <strong class="mono">probing {{ list.seed.host_key }} -> #{{ list.seed.strategy }}</strong>
+            </template>
+            <template v-else-if="list?.seed?.last_result">
+              <strong>{{ list.seed.state || 'idle' }}</strong>
+              · {{ list.seed.last_host }} #{{ list.seed.last_strategy }} = {{ list.seed.last_result }}
+              <span v-if="list.seed.pending"> · в очереди {{ list.seed.pending }}</span>
+            </template>
+            <template v-else><strong>{{ list?.seed?.state || '-' }}</strong></template>
+            <template v-if="formatRelativeTime(list?.seed?.updated_at)"> · {{ formatRelativeTime(list?.seed?.updated_at) }}</template>
+          </span>
+          <span v-if="list?.seed?.last_error" class="gv-seed-err mono" :title="list.seed.last_error">
+            Ошибка seed: {{ list.seed.last_error }}
+          </span>
+        </div>
+        <label class="gv-pop-toggle" title="Включает или выключает автоматическую привязку POP-узлов P2 без перезапуска nfqws2">
+          <input
+            type="checkbox"
+            :checked="autoLocksEnabled"
+            :disabled="busyActive"
+            @change="toggleAutoLocks(($event.target as HTMLInputElement).checked)"
+          >
+          <span>POP-автолоки</span>
+          <span class="chip" :class="{ on: autoLocksEnabled }">{{ autoLocksEnabled ? 'вкл' : 'выкл' }}</span>
+        </label>
       </div>
       <details v-if="(list?.auto_locks || []).length" class="pop-fold">
-        <summary>POP-автолоки ({{ list?.auto_locks?.length }})</summary>
+        <summary>
+          POP-автолоки ({{ list?.auto_locks?.length }})<template v-if="!autoLocksEnabled"> · отключены</template>
+        </summary>
+        <div class="pop-actions">
+          <span class="pop-note">Изменения применяются в nfqws2 за несколько секунд без перезапуска.</span>
+          <button
+            type="button"
+            class="ghost danger compact-btn"
+            :disabled="busyActive"
+            :class="{ 'is-busy': busyButton === 'pop-clear-all' }"
+            @click="clearAllAutoLocks"
+          >
+            Сбросить все
+          </button>
+        </div>
         <div class="pop-list">
-          <div v-for="lock in (list?.auto_locks || [])" :key="lock.host + ':' + lock.strategy" class="pop-row">
+          <div v-for="lock in (list?.auto_locks || [])" :key="lock.host + ':' + lock.strategy + ':' + (lock.scope || '')" class="pop-row">
             <code class="mono">{{ lock.host }}</code>
             <span class="chip on">#{{ lock.strategy }}</span>
-            <span class="chip">{{ lock.source === 'seed' ? 'seed' : 'learned' }}</span>
+            <span
+              class="chip"
+              :title="lock.source === 'seed' ? 'Непроверенный transfer-seed (circular_locked игнорирует)' : 'Подтверждённый POP-лок (Seeder или circular_quality)'"
+            >
+              {{ lock.source === 'seed' ? 'seed' : 'learned' }}
+            </span>
             <span v-if="lock.scope && lock.scope !== 'default'" class="chip">{{ lock.scope }}</span>
+            <button
+              type="button"
+              class="ghost icon-btn pop-rm-btn"
+              aria-label="Снять привязку стратегии"
+              :title="`Снять привязку стратегии #${lock.strategy} для ${lock.host}`"
+              :disabled="busyActive"
+              :class="{ 'is-busy': busyButton === `pop-rm-${lock.host}:${lock.scope || 'default'}` }"
+              @click="removeAutoLock(lock)"
+            >
+              <Icon name="cross" class="icon-sm" />
+            </button>
           </div>
         </div>
+      </details>
+      <details class="pop-fold gv-help">
+        <summary>Справка по параметрам</summary>
+        <dl class="gv-help-list">
+          <div class="gv-help-row">
+            <dt>Сбор CDN</dt>
+            <dd>Перехват Media CDN узлов <code class="mono">rrN---sn-*.googlevideo.com</code> из TLS SNI (<code class="mono">sni-hosts.log</code>) и DNS-ответов.</dd>
+          </div>
+          <div class="gv-help-row">
+            <dt>WSSIZE</dt>
+            <dd>Плавное раскрытие TCP-окна (<code class="mono">wssize-ramp.lua</code>) в профиле P2 применяется только к IPv4 из набора <code class="mono">z2r_googlevideo4</code> (<code class="mono">googlevideo-ipv4.txt</code> и локально собранные узлы).</dd>
+          </div>
+          <div class="gv-help-row">
+            <dt>Seed</dt>
+            <dd>Фоновый TLS-пробник новых <code class="mono">sn-*</code> узлов Media CDN для подбора рабочей стратегии профиля P2 заранее, до подключения клиента.</dd>
+          </div>
+          <div class="gv-help-row">
+            <dt>POP-автолоки</dt>
+            <dd><code class="mono">learned</code> — подтверждённая стратегия (от Seeder или <code class="mono">circular_quality</code>), используемая профилем P2; <code class="mono">seed</code> — предварительная запись (transfer-seed), игнорируемая <code class="mono">circular_locked</code> до проверки.</dd>
+          </div>
+        </dl>
       </details>
     </section>
 
@@ -493,6 +646,14 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
                 </span>
                 <span v-if="isGooglevideo && item.ip" class="dom-ip mono">{{ item.ip }}</span>
                 <span v-if="isGooglevideo && item.source" class="chip">{{ item.source }}</span>
+                <span
+                  v-if="isGooglevideo && rowPopLock(item.value)"
+                  class="chip mono"
+                  :class="{ on: autoLocksEnabled && rowPopLock(item.value)!.source !== 'seed' }"
+                  :title="`POP ${rowPopLock(item.value)!.host}: #${rowPopLock(item.value)!.strategy} (${rowPopLock(item.value)!.source === 'seed' ? 'seed' : 'learned'})${autoLocksEnabled ? '' : ' (выкл)'}`"
+                >
+                  POP #{{ rowPopLock(item.value)!.strategy }}
+                </span>
               </template>
             </div>
 
@@ -541,7 +702,7 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
                 </button>
               </template>
               <button
-                v-if="renaming !== item.value && !autoLocked"
+                v-if="renaming !== item.value && !autoLocked && !isGooglevideo"
                 type="button"
                 class="ghost icon-btn"
                 aria-label="Переименовать"
@@ -550,6 +711,18 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
                 @click="beginRename(item.value)"
               >
                 <Icon name="pencil" class="icon-sm" />
+              </button>
+              <button
+                v-if="isGooglevideo && rowPopLock(item.value)"
+                type="button"
+                class="ghost icon-btn"
+                :aria-label="`Снять POP-автолок ${rowPopLock(item.value)!.host}`"
+                :title="`Снять POP-автолок ${rowPopLock(item.value)!.host} (#${rowPopLock(item.value)!.strategy})`"
+                :disabled="busyActive"
+                :class="{ 'is-busy': busyButton === `pop-rm-${rowPopLock(item.value)!.host}:${rowPopLock(item.value)!.scope || 'default'}` }"
+                @click="removeAutoLock(rowPopLock(item.value)!)"
+              >
+                <Icon name="cross" class="icon-sm" />
               </button>
               <button
                 v-if="!autoLocked"
@@ -598,8 +771,61 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
   font-size: 0.84rem;
   color: var(--muted);
 }
+.gv-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+.gv-pop-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.84rem;
+  cursor: pointer;
+  user-select: none;
+}
 .gv-meta strong { color: var(--ink); }
+.gv-seed-err {
+  color: var(--danger);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+.gv-help-list {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0.5rem 0 0;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 0.8rem;
+}
+.gv-help-row {
+  display: grid;
+  grid-template-columns: minmax(7.5rem, auto) minmax(0, 1fr);
+  gap: 0.25rem 0.8rem;
+}
+.gv-help-row dt { font-weight: 600; color: var(--ink); }
+.gv-help-row dd { margin: 0; color: var(--muted); }
 .pop-fold summary { cursor: pointer; font-size: 0.8rem; color: var(--muted); }
+.pop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.75rem;
+  margin-top: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.pop-note { min-width: 0; }
+.pop-rm-btn {
+  min-width: 1.45rem;
+  min-height: 1.45rem;
+  padding: 0.12rem;
+}
 .pop-list { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.5rem; }
 .pop-row {
   display: inline-flex;
@@ -682,5 +908,6 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
 
 @media (max-width: 780px) {
   .toolbar-grid { grid-template-columns: 1fr; }
+  .gv-help-row { grid-template-columns: 1fr; }
 }
 </style>

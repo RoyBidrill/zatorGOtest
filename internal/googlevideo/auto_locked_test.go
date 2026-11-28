@@ -290,3 +290,138 @@ func TestSeederBatchProbeFailureDoesNotWriteLockAndIsRateLimited(t *testing.T) {
 		t.Fatalf("status = %+v", status)
 	}
 }
+
+func TestRemoveAndClearAutoLocks(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auto_locked.tsv")
+	seedRows := []AutoLock{
+		{Askey: "2", Scope: "default", Host: "sn-a", Strategy: 41, Source: SourceLearned},
+		{Askey: "2", Scope: "work", Host: "sn-a", Strategy: 16, Source: SourceSeed},
+		{Askey: "2", Scope: "default", Host: "sn-b", Strategy: 41, Source: SourceLearned},
+		{Askey: "tls", Scope: "default", Host: "example.com", Strategy: 5, Source: SourceLearned},
+	}
+	for _, r := range seedRows {
+		if err := UpsertAutoLock(path, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if rm, err := RemoveAutoLock(path, "2", "default", "../bad"); err != nil || rm {
+		t.Fatalf("expected invalid key not removed, got (%v, %v)", rm, err)
+	}
+	if rm, err := RemoveAutoLock(path, "2", "default", "sn-missing"); err != nil || rm {
+		t.Fatalf("expected missing key false, got (%v, %v)", rm, err)
+	}
+	rm, err := RemoveAutoLock(path, "2", "default", "SN-A")
+	if err != nil || !rm {
+		t.Fatalf("RemoveAutoLock(default, SN-A) = (%v, %v)", rm, err)
+	}
+	got, err := ParseAutoLockedTSV(path)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("expected 3 rows left (work sn-a, default sn-b, tls example.com), got %+v err=%v", got, err)
+	}
+
+	removed, err := ClearAutoLocks(path, "2", "")
+	if err != nil || len(removed) != 2 {
+		t.Fatalf("ClearAutoLocks = (%v, %v), want 2 hostkeys", removed, err)
+	}
+	got, err = ParseAutoLockedTSV(path)
+	if err != nil || len(got) != 1 || got[0].Askey != "tls" || got[0].Host != "example.com" {
+		t.Fatalf("expected only tls row remaining after P2 clear, got %+v err=%v", got, err)
+	}
+
+	if rm, err := ClearAutoLocks(path, "tls", "default"); err != nil || len(rm) != 1 {
+		t.Fatalf("ClearAutoLocks(tls) = (%v, %v)", rm, err)
+	}
+	got, err = ParseAutoLockedTSV(path)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected empty file, got %+v err=%v", got, err)
+	}
+}
+
+func TestSeederDeferHostsSkipsTransferAndProbe(t *testing.T) {
+	dir := t.TempDir()
+	live := filepath.Join(dir, "live.tsv")
+	// Majority 41 so transfer-seed would normally write any missing sn-* immediately.
+	_ = UpsertAutoLock(live, AutoLock{Askey: "2", Host: "sn-old1", Strategy: 41, Source: SourceLearned})
+	_ = UpsertAutoLock(live, AutoLock{Askey: "2", Host: "sn-old2", Strategy: 41, Source: SourceLearned})
+
+	probeCalls := 0
+	s := NewSeeder(SeederConfig{
+		LivePath:      live,
+		RetryInterval: time.Hour,
+		ListHosts: func() ([]string, error) {
+			return []string{"rr1---sn-deferred.googlevideo.com"}, nil
+		},
+		ProbeBatch: func(context.Context, string, []int, func(int)) (int, string, error) {
+			probeCalls++
+			return 16, "ok", nil
+		},
+	})
+	s.DeferHosts("sn-deferred")
+	s.tick(context.Background())
+	got, err := ParseAutoLockedTSV(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range got {
+		if l.Host == "sn-deferred" {
+			t.Fatalf("deferred host was re-seeded immediately: %+v", got)
+		}
+	}
+	if probeCalls != 0 {
+		t.Fatalf("expected 0 probe calls for deferred host, got %d", probeCalls)
+	}
+
+	// Without majority, probe branch should also skip deferred host.
+	if _, err := RemoveAutoLock(live, "2", "default", "sn-old2"); err != nil {
+		t.Fatal(err)
+	}
+	s.tick(context.Background())
+	if probeCalls != 0 {
+		t.Fatalf("expected probe to skip deferred host, got %d", probeCalls)
+	}
+}
+
+func TestSeederRespectsEnabledToggle(t *testing.T) {
+	dir := t.TempDir()
+	live := filepath.Join(dir, "live.tsv")
+	enabled := false
+	probeCalls := 0
+	s := NewSeeder(SeederConfig{
+		LivePath: live,
+		Enabled:  func() bool { return enabled },
+		ListHosts: func() ([]string, error) {
+			return []string{"rr1---sn-toggle.googlevideo.com"}, nil
+		},
+		ProbeBatch: func(context.Context, string, []int, func(int)) (int, string, error) {
+			probeCalls++
+			return 41, "ok", nil
+		},
+	})
+
+	s.tick(context.Background())
+	if probeCalls != 0 {
+		t.Fatalf("expected 0 probe calls while disabled, got %d", probeCalls)
+	}
+	if st := s.Status(); st.State != "disabled" {
+		t.Fatalf("expected state=disabled, got %+v", st)
+	}
+	if got, err := ParseAutoLockedTSV(live); err != nil || len(got) != 0 {
+		t.Fatalf("expected no locks written while disabled, got %+v err=%v", got, err)
+	}
+
+	enabled = true
+	s.SetEnabled(true)
+	if st := s.Status(); st.State != "idle" {
+		t.Fatalf("expected state=idle after SetEnabled(true), got %+v", st)
+	}
+	s.tick(context.Background())
+	if probeCalls != 1 {
+		t.Fatalf("expected 1 probe call after re-enabling, got %d", probeCalls)
+	}
+	got, err := ParseAutoLockedTSV(live)
+	if err != nil || len(got) != 1 || got[0].Host != "sn-toggle" {
+		t.Fatalf("expected lock after re-enabling, got %+v err=%v", got, err)
+	}
+}

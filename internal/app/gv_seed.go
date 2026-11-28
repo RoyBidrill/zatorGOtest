@@ -23,8 +23,47 @@ var (
 	gvSeeder   *googlevideo.Seeder
 )
 
+// GooglevideoAutoLocksEnabled сообщает, включены ли POP-автолоки профиля P2.
+func (a *App) GooglevideoAutoLocksEnabled() bool {
+	if a == nil {
+		return true
+	}
+	_, err := os.Stat(a.Paths.AutoLockedDisabledFlag())
+	return err != nil
+}
+
+// SetGooglevideoAutoLocksEnabled включает или выключает POP-автолоки без перезапуска nfqws2.
+func (a *App) SetGooglevideoAutoLocksEnabled(enabled bool) error {
+	if a == nil {
+		return nil
+	}
+	flag := a.Paths.AutoLockedDisabledFlag()
+	if enabled {
+		if err := os.Remove(flag); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(flag), 0o755); err != nil {
+			return err
+		}
+		if err := fsutil.AtomicWriteFile(flag, []byte("1\n"), 0o644); err != nil {
+			return err
+		}
+	}
+	gvSeederMu.Lock()
+	s := gvSeeder
+	gvSeederMu.Unlock()
+	if s != nil {
+		s.SetEnabled(enabled)
+	}
+	return nil
+}
+
 // GooglevideoSeedStatus — статус фонового автопробоя для Domains UI.
 func (a *App) GooglevideoSeedStatus() googlevideo.SeedStatus {
+	if !a.GooglevideoAutoLocksEnabled() {
+		return googlevideo.SeedStatus{State: "disabled"}
+	}
 	gvSeederMu.Lock()
 	s := gvSeeder
 	gvSeederMu.Unlock()
@@ -44,6 +83,7 @@ func (a *App) StartGooglevideoSeeder(ctx context.Context) {
 	seeder := googlevideo.NewSeeder(googlevideo.SeederConfig{
 		LivePath:  paths.LiveAutoLockedTSV(),
 		StatePath: a.Paths.AutoLockedTSV,
+		Enabled:   a.GooglevideoAutoLocksEnabled,
 		ListHosts: func() ([]string, error) {
 			_, _ = a.SyncGooglevideoHosts()
 			return a.GooglevideoHosts().List()
@@ -58,11 +98,14 @@ func (a *App) StartGooglevideoSeeder(ctx context.Context) {
 		OnSeeded: func(hostKey string, strategy int) {
 			_ = hostKey
 			_ = strategy
-			a.touchAutoLockedReloadStamp()
+			a.touchAutoLockedReloadStamp(false)
 			a.EnsureGooglevideoMidstream(context.Background())
 		},
 	})
 	gvSeeder = seeder
+	if !a.GooglevideoAutoLocksEnabled() {
+		seeder.SetEnabled(false)
+	}
 	seeder.Start(ctx)
 }
 
@@ -140,10 +183,87 @@ func (a *App) StopGooglevideoSeeder() {
 }
 
 // touchAutoLockedReloadStamp сигналит Lua (slm_merge_auto_locked_from_disk), что TSV обновился.
-func (a *App) touchAutoLockedReloadStamp() {
-	_ = os.MkdirAll("/tmp", 0o755)
-	_ = fsutil.AtomicWriteFile("/tmp/z2r-auto-locked.reload",
-		[]byte(fmt.Sprintf("%d\n", time.Now().UnixNano())), 0o644)
+// При replace=true Lua сбрасывает удалённые auto-локи из памяти без перезапуска nfqws2.
+func (a *App) touchAutoLockedReloadStamp(replace bool) {
+	stampPath := paths.LiveAutoLockedReloadStamp()
+	_ = os.MkdirAll(filepath.Dir(stampPath), 0o755)
+	body := fmt.Sprintf("%d\n", time.Now().UnixNano())
+	if replace {
+		body = fmt.Sprintf("replace:%d\n", time.Now().UnixNano())
+	}
+	_ = fsutil.AtomicWriteFile(stampPath, []byte(body), 0o644)
+}
+
+// RemoveGooglevideoAutoLock удаляет POP-автолок профиля 2 из state- и live-файлов auto_locked.tsv.
+func (a *App) RemoveGooglevideoAutoLock(scope, host string) (bool, error) {
+	if a == nil {
+		return false, nil
+	}
+	normHost, ok := googlevideo.ValidAutoLockHostKey(host)
+	if !ok {
+		return false, fmt.Errorf("некорректный hostkey: %q", host)
+	}
+	if scope == "" {
+		scope = orchestra.ScopeDefault
+	}
+	rmState, err1 := googlevideo.RemoveAutoLock(a.Paths.AutoLockedTSV, "2", scope, normHost)
+	if err1 != nil {
+		return false, err1
+	}
+	rmLive, err2 := googlevideo.RemoveAutoLock(paths.LiveAutoLockedTSV(), "2", scope, normHost)
+	if err2 != nil {
+		return rmState, err2
+	}
+	if rmState || rmLive {
+		a.touchAutoLockedReloadStamp(true)
+		gvSeederMu.Lock()
+		s := gvSeeder
+		gvSeederMu.Unlock()
+		if s != nil {
+			s.DeferHosts(normHost)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// ClearGooglevideoAutoLocks удаляет все POP-автолоки профиля 2 (или одного scope).
+func (a *App) ClearGooglevideoAutoLocks(scope string) (int, error) {
+	if a == nil {
+		return 0, nil
+	}
+	hostsState, err1 := googlevideo.ClearAutoLocks(a.Paths.AutoLockedTSV, "2", scope)
+	if err1 != nil {
+		return 0, err1
+	}
+	hostsLive, err2 := googlevideo.ClearAutoLocks(paths.LiveAutoLockedTSV(), "2", scope)
+	if err2 != nil {
+		return len(hostsState), err2
+	}
+	seen := map[string]struct{}{}
+	var keys []string
+	for _, h := range hostsState {
+		if _, dup := seen[h]; !dup {
+			seen[h] = struct{}{}
+			keys = append(keys, h)
+		}
+	}
+	for _, h := range hostsLive {
+		if _, dup := seen[h]; !dup {
+			seen[h] = struct{}{}
+			keys = append(keys, h)
+		}
+	}
+	if len(keys) > 0 {
+		a.touchAutoLockedReloadStamp(true)
+		gvSeederMu.Lock()
+		s := gvSeeder
+		gvSeederMu.Unlock()
+		if s != nil {
+			s.DeferHosts(keys...)
+		}
+	}
+	return len(keys), nil
 }
 
 // EnsureGooglevideoMidstream — sync hosts + ipv4 для WSSIZE mark/ipset + custom.d hook.

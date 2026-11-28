@@ -50,10 +50,11 @@ const (
 	timeLayout = "20060102_150405"
 
 	// Имена записей архива.
-	entryConfig   = "config"
-	entryLists    = "lists"
-	entryOrch     = "orchestra"
-	autoLockedTSV = "auto_locked.tsv"
+	entryConfig        = "config"
+	entryLists         = "lists"
+	entryOrch          = "orchestra"
+	autoLockedTSV      = "auto_locked.tsv"
+	autoLockedDisabled = "auto_locked.disabled"
 )
 
 // Ошибки пакета.
@@ -95,6 +96,7 @@ func stateOrchestraFiles() []string {
 		orchestra.LockedFileName,
 		orchestra.LockedManualFileName,
 		autoLockedTSV,
+		autoLockedDisabled,
 		orchestra.BlobOverrideFileName,
 		orchestra.BlobFilesFileName,
 		orchestra.SNIOverrideFileName,

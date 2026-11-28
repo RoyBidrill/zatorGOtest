@@ -8,9 +8,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/AloofLibra/zator/internal/fsutil"
 )
+
+var autoLockedMu sync.Mutex
 
 // Источники auto-lock для UI / seed-воркера.
 const (
@@ -249,6 +252,24 @@ func FormatAutoLockedLine(l AutoLock) string {
 	return fmt.Sprintf("%s\t%s\t%s\t%d\t%s", l.Askey, scope, l.Host, l.Strategy, src)
 }
 
+// ValidAutoLockHostKey проверяет ключ хоста для auto_locked.tsv (без пробелов, табов и путей).
+func ValidAutoLockHostKey(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || len(s) > 253 || strings.Contains(s, "..") {
+		return "", false
+	}
+	if s[0] == '.' || s[len(s)-1] == '.' || s[0] == '-' || s[len(s)-1] == '-' {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return "", false
+		}
+	}
+	return s, true
+}
+
 // UpsertAutoLock записывает/обновляет лок в TSV (live path). Не затирает
 // существующий learned более слабым seed.
 func UpsertAutoLock(path string, lock AutoLock) error {
@@ -261,6 +282,8 @@ func UpsertAutoLock(path string, lock AutoLock) error {
 	if lock.Source == "" {
 		lock.Source = SourceLearned
 	}
+	autoLockedMu.Lock()
+	defer autoLockedMu.Unlock()
 	existing, err := ParseAutoLockedTSV(path)
 	if err != nil {
 		return err
@@ -290,17 +313,85 @@ func UpsertAutoLock(path string, lock AutoLock) error {
 	if !found {
 		merged = append(merged, lock)
 	}
-	sort.Slice(merged, func(i, j int) bool {
-		if merged[i].Askey != merged[j].Askey {
-			return merged[i].Askey < merged[j].Askey
+	return writeAutoLockedTSV(path, merged)
+}
+
+// RemoveAutoLock удаляет запись auto-lock для askey/scope/host из TSV-файла.
+func RemoveAutoLock(path, askey, scope, host string) (bool, error) {
+	if path == "" || askey == "" {
+		return false, nil
+	}
+	if scope == "" {
+		scope = "default"
+	}
+	normHost, ok := ValidAutoLockHostKey(host)
+	if !ok {
+		return false, nil
+	}
+	autoLockedMu.Lock()
+	defer autoLockedMu.Unlock()
+	existing, err := ParseAutoLockedTSV(path)
+	if err != nil {
+		return false, err
+	}
+	keep := make([]AutoLock, 0, len(existing))
+	removed := false
+	for _, e := range existing {
+		if e.Askey == askey && e.Scope == scope && e.Host == normHost {
+			removed = true
+			continue
 		}
-		if merged[i].Scope != merged[j].Scope {
-			return merged[i].Scope < merged[j].Scope
+		keep = append(keep, e)
+	}
+	if !removed {
+		return false, nil
+	}
+	return true, writeAutoLockedTSV(path, keep)
+}
+
+// ClearAutoLocks удаляет все записи auto-lock для askey (при пустом scope — во всех scopes).
+func ClearAutoLocks(path, askey, scope string) ([]string, error) {
+	if path == "" || askey == "" {
+		return nil, nil
+	}
+	autoLockedMu.Lock()
+	defer autoLockedMu.Unlock()
+	existing, err := ParseAutoLockedTSV(path)
+	if err != nil {
+		return nil, err
+	}
+	keep := make([]AutoLock, 0, len(existing))
+	seen := map[string]struct{}{}
+	var removedHosts []string
+	for _, e := range existing {
+		if e.Askey == askey && (scope == "" || e.Scope == scope) {
+			if _, dup := seen[e.Host]; !dup {
+				seen[e.Host] = struct{}{}
+				removedHosts = append(removedHosts, e.Host)
+			}
+			continue
 		}
-		return merged[i].Host < merged[j].Host
+		keep = append(keep, e)
+	}
+	if len(removedHosts) == 0 {
+		return nil, nil
+	}
+	sort.Strings(removedHosts)
+	return removedHosts, writeAutoLockedTSV(path, keep)
+}
+
+func writeAutoLockedTSV(path string, rows []AutoLock) error {
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Askey != rows[j].Askey {
+			return rows[i].Askey < rows[j].Askey
+		}
+		if rows[i].Scope != rows[j].Scope {
+			return rows[i].Scope < rows[j].Scope
+		}
+		return rows[i].Host < rows[j].Host
 	})
 	var b strings.Builder
-	for _, l := range merged {
+	for _, l := range rows {
 		b.WriteString(FormatAutoLockedLine(l))
 		b.WriteByte('\n')
 	}

@@ -35,6 +35,26 @@ local SLM_AUTO_LOCKED_LAST_MERGE = 0
 local SLM_AUTO_LOCKED_MERGE_INTERVAL = 5
 local SLM_AUTO_LOCKED_RELOAD_STAMP = "/tmp/z2r-auto-locked.reload"
 local SLM_AUTO_LOCKED_LAST_STAMP = ""
+local SLM_AUTO_LOCKED_DISABLED_PATH = "/opt/zator/state/orchestra/auto_locked.disabled"
+local SLM_AUTO_LOCKED_DISABLED = false
+local SLM_AUTO_LOCKED_DISABLED_CHECKED = 0
+
+local function slm_is_auto_locked_disabled()
+    local now = os.time()
+    if SLM_AUTO_LOCKED_DISABLED_CHECKED > 0
+        and now - SLM_AUTO_LOCKED_DISABLED_CHECKED < SLM_AUTO_LOCKED_MERGE_INTERVAL then
+        return SLM_AUTO_LOCKED_DISABLED
+    end
+    SLM_AUTO_LOCKED_DISABLED_CHECKED = now
+    local f = io.open(SLM_AUTO_LOCKED_DISABLED_PATH, "r")
+    if f then
+        f:close()
+        SLM_AUTO_LOCKED_DISABLED = true
+    else
+        SLM_AUTO_LOCKED_DISABLED = false
+    end
+    return SLM_AUTO_LOCKED_DISABLED
+end
 
 -- ==================== SEPARATE SUBDOMAINS ====================
 -- Domains that should NOT be grouped by NLD (need separate strategies)
@@ -579,6 +599,40 @@ local function slm_merge_auto_locked_file(path, preload)
     return true
 end
 
+-- Полностью синхронизировать auto_locked с диском (при удалении/сбросе локов),
+-- очищая удалённые non-user автолоки и в памяти SLM_QUALITY без рестарта nfqws2.
+local function slm_replace_auto_locked_from_file(path)
+    local f = io.open(path, "r")
+    if not f then return false end
+    f:close()
+    local old_auto = SLM_AUTO_LOCKED
+    SLM_AUTO_LOCKED = { _loaded = true }
+    SLM_AUTO_LOCKED_SOURCE = {}
+    slm_merge_auto_locked_file(path, true)
+    for askey, scopes in pairs(old_auto) do
+        if type(scopes) == "table" and askey ~= "_loaded" then
+            for scope, hosts in pairs(scopes) do
+                if type(hosts) == "table" then
+                    for host in pairs(hosts) do
+                        local still = SLM_AUTO_LOCKED[askey]
+                            and SLM_AUTO_LOCKED[askey][scope]
+                            and SLM_AUTO_LOCKED[askey][scope][host]
+                        if not still then
+                            local bucket = slm_get_quality_bucket(askey, scope)
+                            local qrec = bucket and bucket[host]
+                            if qrec and not qrec.is_user_lock then
+                                qrec.locked_strategy = nil
+                                qrec.lock_reason = nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return true
+end
+
 -- Подтянуть Go-seed / внешние записи с диска без полного wipe памяти.
 function slm_merge_auto_locked_from_disk(force)
     local now = os.time()
@@ -589,13 +643,20 @@ function slm_merge_auto_locked_from_disk(force)
     local stamp_f = io.open(SLM_AUTO_LOCKED_RELOAD_STAMP, "r")
     local stamp = stamp_f and stamp_f:read("*l") or ""
     if stamp_f then stamp_f:close() end
-    if not force and stamp ~= "" and stamp == SLM_AUTO_LOCKED_LAST_STAMP
+    local stamp_changed = stamp ~= "" and stamp ~= SLM_AUTO_LOCKED_LAST_STAMP
+    if not force and stamp ~= "" and not stamp_changed
         and SLM_AUTO_LOCKED_LAST_MERGE > 0 then
         return
     end
-    SLM_AUTO_LOCKED_LAST_STAMP = stamp or ""
+    if stamp ~= "" then
+        SLM_AUTO_LOCKED_LAST_STAMP = stamp
+    end
     SLM_AUTO_LOCKED_LAST_MERGE = now
-    slm_merge_auto_locked_file(SLM_AUTO_LOCKED_PATH, true)
+    if stamp_changed and string.sub(stamp, 1, 8) == "replace:" then
+        slm_replace_auto_locked_from_file(SLM_AUTO_LOCKED_PATH)
+    else
+        slm_merge_auto_locked_file(SLM_AUTO_LOCKED_PATH, true)
+    end
 end
 
 -- Serializes the whole SLM_AUTO_LOCKED table to `path`. Returns true on
@@ -705,6 +766,7 @@ end
 function slm_commit_auto_lock(askey, hostkey, strategy_id, reason, scope)
     if not hostkey or not strategy_id then return false end
     askey = askey or "default"
+    if tostring(askey) == "2" and slm_is_auto_locked_disabled() then return false end
 
     local key = slm_normalize_hostkey(hostkey)
     if not key or slm_is_blocked(askey, key, strategy_id, scope) then return false end
@@ -988,6 +1050,7 @@ end
 --- must never silently become active strategy locks.
 function slm_get_verified_auto_locked(askey, hostname, scope)
     if not askey or not hostname then return nil end
+    if tostring(askey) == "2" and slm_is_auto_locked_disabled() then return nil end
     if type(slm_merge_auto_locked_from_disk) == "function" then
         slm_merge_auto_locked_from_disk(false)
     end
@@ -1196,6 +1259,11 @@ local function slm_load_auto_locked()
     end
     if not f then return end
     f:close()
+    local stamp_f = io.open(SLM_AUTO_LOCKED_RELOAD_STAMP, "r")
+    if stamp_f then
+        SLM_AUTO_LOCKED_LAST_STAMP = stamp_f:read("*l") or ""
+        stamp_f:close()
+    end
     slm_merge_auto_locked_file(source_path, true)
     SLM_AUTO_LOCKED_LAST_MERGE = os.time()
 
