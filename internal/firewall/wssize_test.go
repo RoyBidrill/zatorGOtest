@@ -649,6 +649,48 @@ func TestWssizeAddIPsMergesIncrementally(t *testing.T) {
 	})
 }
 
+func TestWssizeEnsureSetWithoutProdHooks(t *testing.T) {
+	t.Run("iptables_when_disabled_in_config", func(t *testing.T) {
+		r := NewRecordingRunner("iptables", "ipset")
+		cfg := testWssizeConfig(BackendIptables)
+		cfg.Enable = false
+		cfg.NFQWS2Enable = false
+		if err := NewWssize(cfg, r).EnsureSet(context.Background(), []string{"142.250.74.14", "192.168.1.1", "not-an-ip", "2001:db8::1"}); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Join(r.Lines(), "\n")
+		if strings.Contains(lines, "iptables") {
+			t.Fatalf("EnsureSet must not touch iptables hooks: %s", lines)
+		}
+		if !strings.Contains(lines, "ipset create z2r_googlevideo4") {
+			t.Fatalf("ipset create missing: %s", lines)
+		}
+		stdin := r.Calls()[1].Stdin
+		if !strings.Contains(stdin, "add z2r_googlevideo4 142.250.74.14 -exist") ||
+			!strings.Contains(stdin, "add z2r_googlevideo4 203.0.113.4 -exist") ||
+			strings.Contains(stdin, "192.168.1.1") {
+			t.Fatalf("unexpected ipset restore stdin: %q", stdin)
+		}
+	})
+
+	t.Run("nftables", func(t *testing.T) {
+		r := NewRecordingRunner("nft")
+		r.Handler = nftHandler(map[string]string{})
+		cfg := testWssizeConfig(BackendNftables)
+		cfg.Enable = false
+		if err := NewWssize(cfg, r).EnsureSet(context.Background(), []string{"142.250.74.14"}); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Join(r.Lines(), "\n")
+		if strings.Contains(lines, "postnat_hook") || strings.Contains(lines, "prenat_hook") {
+			t.Fatalf("EnsureSet must not touch nft hooks: %s", lines)
+		}
+		if !strings.Contains(lines, "nft add set inet zapret2 z2r_googlevideo4") {
+			t.Fatalf("expected nft add set: %s", lines)
+		}
+	})
+}
+
 func contains(s []string, v string) bool {
 	for _, x := range s {
 		if x == v {

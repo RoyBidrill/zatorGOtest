@@ -463,6 +463,10 @@ func (c *Checker) CheckGooglevideoMediaURLsWithTLS(ctx context.Context, targetUR
 	audioHost, audioErr := validateYouTubeMediaURL(media.AudioURL)
 	videoHost, videoErr := validateYouTubeMediaURL(media.VideoURL)
 	if audioErr != nil || videoErr != nil {
+		if (audioErr != nil && audioErr.Error() == "expired_media_url") ||
+			(videoErr != nil && videoErr.Error() == "expired_media_url") {
+			return unknownMediaTarget(targetURL, media.VideoID, "expired_media_url")
+		}
 		return unknownMediaTarget(targetURL, media.VideoID, "invalid_media_url")
 	}
 	pref = ParseTLSPref(string(pref))

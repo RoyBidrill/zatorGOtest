@@ -52,20 +52,22 @@ type DomainReport struct {
 // Report — снимок прогресса для WebUI (GET settings.cgi?setting=supersweep).
 // Формат совпадает с docs/API.md.
 type Report struct {
-	Available bool           `json:"available"`
-	State     State          `json:"state"`
-	Active    bool           `json:"active"`
-	Source    string         `json:"source"`
-	Started   int64          `json:"started"`
-	Updated   int64          `json:"updated"`
-	Scope     string         `json:"scope"`
-	Phase     string         `json:"phase"`
-	Completed int            `json:"completed"`
-	Total     int            `json:"total"`
-	Error     string         `json:"error,omitempty"`
-	Workers   []WorkerReport `json:"workers"`
-	Applied   []AppliedRow   `json:"applied"`
-	Domains   []DomainReport `json:"domains"`
+	Available   bool           `json:"available"`
+	State       State          `json:"state"`
+	Active      bool           `json:"active"`
+	Source      string         `json:"source"`
+	Started     int64          `json:"started"`
+	Updated     int64          `json:"updated"`
+	Scope       string         `json:"scope"`
+	Phase       string         `json:"phase"`
+	UseWssize   *bool          `json:"use_wssize,omitempty"`
+	RandomOrder bool           `json:"random_order,omitempty"`
+	Completed   int            `json:"completed"`
+	Total       int            `json:"total"`
+	Error       string         `json:"error,omitempty"`
+	Workers     []WorkerReport `json:"workers"`
+	Applied     []AppliedRow   `json:"applied"`
+	Domains     []DomainReport `json:"domains"`
 }
 
 // JSON сериализует отчёт.
@@ -135,18 +137,44 @@ func ReadReport(dir string, opts ReportOptions) (Report, error) {
 	}
 	active := state.InProgress() && alive
 	phase := ""
+	aliveSet := make(map[string]bool)
 	if active {
-		phase = strings.SplitN(status["alive"], ",", 2)[0]
+		if status["multi_active"] == "1" {
+			var parts []string
+			for _, part := range strings.Split(status["alive"], ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					parts = append(parts, p)
+					aliveSet[p] = true
+				}
+			}
+			phase = strings.Join(parts, ",")
+		} else {
+			phase = strings.SplitN(status["alive"], ",", 2)[0]
+			if phase != "" {
+				aliveSet[phase] = true
+			}
+		}
 	}
 	scope := status["scope"]
 	if scope == "" {
 		scope = "default"
 	}
 
+	var useWssize *bool
+	switch status["use_wssize"] {
+	case "1":
+		v := true
+		useWssize = &v
+	case "0":
+		v := false
+		useWssize = &v
+	}
+
 	rep := Report{
 		Available: true, State: state, Active: active, Source: SourceLive,
 		Started: int64(atoi(status["started"])), Updated: int64(atoi(status["updated"])),
-		Scope: scope, Phase: phase, Error: strings.TrimSpace(status["error"]),
+		Scope: scope, Phase: phase, UseWssize: useWssize, RandomOrder: status["random_order"] == "1",
+		Error: strings.TrimSpace(status["error"]),
 	}
 
 	applied, winners := readApplied(filepath.Join(dir, fileApplied))
@@ -194,7 +222,7 @@ func ReadReport(dir string, opts ReportOptions) (Report, error) {
 		if s, ok := winners[name]; ok {
 			w.Applied = strconv.Itoa(s)
 		}
-		if active && phase == name {
+		if active && aliveSet[name] {
 			if cur := readTSV(filepath.Join(dir, currentFile(name))); len(cur) > 0 && len(cur[0]) >= 2 && isPositiveInt(cur[0][1]) {
 				n, _ := strconv.Atoi(cur[0][1])
 				w.CurrentStrategy, w.CurrentTarget = &n, cur[0][0]
@@ -306,6 +334,13 @@ func (r Report) TSV() string {
 	if errText := strings.TrimSpace(cleanField(r.Error)); errText != "" {
 		fmt.Fprintf(&b, "E\t%s\n", errText)
 	}
+	if r.UseWssize != nil || r.RandomOrder {
+		ws := "-"
+		if r.UseWssize != nil {
+			ws = b2s(*r.UseWssize)
+		}
+		fmt.Fprintf(&b, "M\t%s\t%s\n", ws, b2s(r.RandomOrder))
+	}
 	return b.String()
 }
 
@@ -363,6 +398,18 @@ func readSavedReport(path string) (Report, bool) {
 		case "E":
 			if len(r) >= 2 {
 				rep.Error = strings.TrimSpace(r[1])
+			}
+		case "M":
+			if len(r) >= 3 {
+				switch r[1] {
+				case "1":
+					v := true
+					rep.UseWssize = &v
+				case "0":
+					v := false
+					rep.UseWssize = &v
+				}
+				rep.RandomOrder = r[2] == "1"
 			}
 		}
 	}
@@ -433,6 +480,13 @@ func (r Report) CLI() string {
 	}
 	if errText := strings.TrimSpace(cleanField(r.Error)); errText != "" {
 		fmt.Fprintf(&b, "E\t%s\n", errText)
+	}
+	if r.UseWssize != nil || r.RandomOrder {
+		ws := "-"
+		if r.UseWssize != nil {
+			ws = b2s(*r.UseWssize)
+		}
+		fmt.Fprintf(&b, "M\t%s\t%s\n", ws, b2s(r.RandomOrder))
 	}
 	return b.String()
 }

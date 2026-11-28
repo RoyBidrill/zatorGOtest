@@ -38,6 +38,12 @@ type Options struct {
 	DownloadStall time.Duration
 	// DownloadRange — сколько байт докачивать (по умолчанию 64 КБ).
 	DownloadRange int
+	// MediaConnectTimeout — таймаут TCP для media-диапазонов googlevideo (по умолчанию 5 с).
+	MediaConnectTimeout time.Duration
+	// MediaMaxTime — полный таймаут одного media-сегмента (по умолчанию 15 с).
+	MediaMaxTime time.Duration
+	// MediaStall — таймаут простоя чтения media-сегмента (по умолчанию 10 с).
+	MediaStall time.Duration
 	// InsecureSkipVerify отключает проверку сертификата (curl -k): на роутерах
 	// нет CA-бандла, а DPI-тесты интересует только транспорт.
 	InsecureSkipVerify bool
@@ -75,6 +81,15 @@ func (o Options) withDefaults() Options {
 	if o.DownloadRange <= 0 {
 		o.DownloadRange = DefaultDownloadRange
 	}
+	if o.MediaConnectTimeout <= 0 {
+		o.MediaConnectTimeout = DefaultMediaConnectTimeout
+	}
+	if o.MediaMaxTime <= 0 {
+		o.MediaMaxTime = DefaultMediaMaxTime
+	}
+	if o.MediaStall <= 0 {
+		o.MediaStall = DefaultMediaStall
+	}
 	if o.UserAgent == "" {
 		o.UserAgent = DefaultUserAgent
 	}
@@ -84,6 +99,15 @@ func (o Options) withDefaults() Options {
 		o.Method = MethodGET
 	}
 	return o
+}
+
+// WithWssizeMediaTimeouts возвращает копию настроек с увеличенными
+// медиа-таймаутами для режима WSSIZE (8с connect / 45с загрузка / 15с stall).
+func WithWssizeMediaTimeouts(opts Options) Options {
+	opts.MediaConnectTimeout = WssizeMediaConnectTimeout
+	opts.MediaMaxTime = WssizeMediaMaxTime
+	opts.MediaStall = WssizeMediaStall
+	return opts
 }
 
 // connState запоминает, состоялось ли TCP-соединение и с кем.
@@ -105,6 +129,7 @@ func (o Options) transport(minV, maxV uint16, st *connState) *http.Transport {
 	if inner == nil {
 		inner = dialer.DialContext
 	}
+	connectTimeout := o.ConnectTimeout
 	allowV6 := o.AllowIPv6
 	return &http.Transport{
 		Proxy: nil, // как --noproxy '*'
@@ -112,7 +137,9 @@ func (o Options) transport(minV, maxV uint16, st *connState) *http.Transport {
 			if !allowV6 && network == "tcp" {
 				network = "tcp4"
 			}
-			c, err := inner(ctx, network, addr)
+			dctx, dcancel := context.WithTimeout(ctx, connectTimeout)
+			defer dcancel()
+			c, err := inner(dctx, network, addr)
 			if err != nil {
 				return nil, err
 			}

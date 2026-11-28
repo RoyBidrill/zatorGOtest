@@ -1,0 +1,25 @@
+//go:build !unix
+
+package blockcheck
+
+import (
+	"os"
+	"os/exec"
+)
+
+func configureProcessGroup(_ *exec.Cmd) {}
+
+func terminateProcessGroup(pid int) error {
+	return killProcessGroup(pid)
+}
+
+func killProcessGroup(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return p.Kill()
+}

@@ -39,6 +39,13 @@ func (s *Server) handleService(w http.ResponseWriter, r *http.Request, p params)
 	s.runtimeMu.Lock()
 	defer s.runtimeMu.Unlock()
 
+	if s.blockcheckRunningLocked() {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":  "Служба занята Blockcheck2",
+			"detail": "дождитесь окончания или отмените blockcheck2",
+		})
+		return
+	}
 	if action != "stop" && s.sweepRunningLocked() {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error":  "Служба занята суперавтопрогоном",

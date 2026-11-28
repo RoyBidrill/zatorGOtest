@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -33,7 +34,27 @@ const (
 // Жёстко прошитый в Lua путь к orchestra (см. assets/lua/locked.lua).
 const productionOrchestraLuaPath = "/opt/zator/state/orchestra"
 
-var probeStrategyArg = regexp.MustCompile(`:strategy=[0-9]+(?:$|:)`)
+var (
+	probeStrategyArg      = regexp.MustCompile(`:strategy=[0-9]+(?:$|:)`)
+	probeLockedLoadSkipRe = regexp.MustCompile(`(?m)(^local function load_locked_tables\(\)\r?\n\s*local now = os\.time\(\)\r?\n)\s*if now and \(now - last_load\) < cache_ttl then return end`)
+)
+
+// ProbeSpec задаёт профили и параметры изолированного пробника nfqws2.
+type ProbeSpec struct {
+	Profiles      []int
+	UseWssize     *bool
+	ProfileHosts  map[int][]string
+	WssizeSeedIPs []string
+}
+
+// MultiProbe — опциональное расширение Probe для многопрофильной изоляции и пополнения WSSIZE-набора.
+type MultiProbe interface {
+	Probe
+	StartMulti(ctx context.Context, spec ProbeSpec) error
+	AddWssizeIPs(ctx context.Context, ips []string) error
+}
+
+var _ MultiProbe = (*NfqwsProbe)(nil)
 
 // NfqwsProbeConfig — параметры изолированного пробника nfqws2.
 type NfqwsProbeConfig struct {
@@ -80,12 +101,16 @@ type NfqwsProbeConfig struct {
 type NfqwsProbe struct {
 	cfg NfqwsProbeConfig
 
-	mu      sync.Mutex
-	ss      *firewall.SuperSweep
-	cmd     *exec.Cmd
-	pid     int
-	profile int
-	started bool
+	mu             sync.Mutex
+	ss             *firewall.SuperSweep
+	cmd            *exec.Cmd
+	pid            int
+	profile        int
+	spec           ProbeSpec
+	wsCfg          firewall.WssizeConfig
+	addedWssizeIPs map[string]struct{}
+	useWssize      bool
+	started        bool
 }
 
 // NewNfqwsProbe создаёт пробник. Config обязателен.
@@ -164,8 +189,18 @@ func (p *NfqwsProbe) checkProcOrphans() bool {
 	return p.cfg.NewCmd == nil || p.cfg.ProcRoot != defaultProcRoot || p.cfg.QueueFile != defaultQueueFile
 }
 
-// Start реализует Probe: поднимает nfqws2 (отдельная очередь) и правила изоляции.
+// Start реализует Probe: поднимает nfqws2 (отдельная очередь) и правила изоляции для одного профиля.
 func (p *NfqwsProbe) Start(ctx context.Context, profile int) error {
+	return p.StartMulti(ctx, ProbeSpec{Profiles: []int{profile}})
+}
+
+// StartMulti поднимает изолированный nfqws2 для одного или нескольких профилей и устанавливает правила транспорта.
+func (p *NfqwsProbe) StartMulti(ctx context.Context, spec ProbeSpec) error {
+	normSpec, err := normalizeProbeSpec(spec)
+	if err != nil {
+		return err
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// Cleanup никогда не через sweep-ctx: cancel иначе оставляет Z2R_SS_*.
@@ -175,7 +210,14 @@ func (p *NfqwsProbe) Start(ctx context.Context, profile int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p.profile = profile
+	p.spec = normSpec
+	p.profile = normSpec.Profiles[0]
+
+	wsCfg, useWssize, err := p.resolveWssizeConfig(normSpec)
+	if err != nil {
+		return err
+	}
+	p.useWssize = useWssize
 
 	if err := os.MkdirAll(p.cfg.OrchestraDir, 0o755); err != nil {
 		return err
@@ -184,9 +226,9 @@ func (p *NfqwsProbe) Start(ctx context.Context, profile int) error {
 		return err
 	}
 	for _, name := range []string{"locked.tsv", "locked.manual.tsv", "auto_locked.tsv"} {
-		path := filepath.Join(p.cfg.OrchestraDir, name)
-		if _, err := os.Stat(path); err != nil {
-			if err := fsutil.AtomicWriteFile(path, nil, 0o644); err != nil {
+		filePath := filepath.Join(p.cfg.OrchestraDir, name)
+		if _, err := os.Stat(filePath); err != nil {
+			if err := fsutil.AtomicWriteFile(filePath, nil, 0o644); err != nil {
 				return err
 			}
 		}
@@ -265,12 +307,22 @@ func (p *NfqwsProbe) Start(ctx context.Context, profile int) error {
 	}
 	ssCfg.ProbeUID = p.cfg.UID
 	ssCfg.TrafficUID = firewall.ResolveTrafficUID()
-	wsCfg, err := firewall.WssizeConfigFromGetter(p.cfg.Config.Get, p.cfg.Paths.ZatorRoot)
-	if err != nil {
-		_ = p.stopLocked(context.Background())
-		return fmt.Errorf("%w: WSSIZE config: %v", ErrProbe, err)
-	}
-	if wsCfg.Active() {
+	if useWssize {
+		wsCfg.Backend = ssCfg.Backend
+		wsCfg.Marks = ssCfg.Marks
+		wsCfg.NftTable = ssCfg.NftTable
+		wsCfg.Postnat = ssCfg.Postnat
+		if err := firewall.NewWssize(wsCfg, p.cfg.Runner).EnsureSet(ctx, normSpec.WssizeSeedIPs); err != nil {
+			_ = p.stopLocked(context.Background())
+			return fmt.Errorf("%w: WSSIZE set: %v", ErrProbe, err)
+		}
+		p.wsCfg = wsCfg
+		p.addedWssizeIPs = make(map[string]struct{}, len(normSpec.WssizeSeedIPs))
+		for _, raw := range normSpec.WssizeSeedIPs {
+			if a, perr := netip.ParseAddr(strings.TrimSpace(raw)); perr == nil && a.Is4() && a.IsGlobalUnicast() && !a.IsPrivate() {
+				p.addedWssizeIPs[a.String()] = struct{}{}
+			}
+		}
 		ssCfg.Wssize = &wsCfg
 	}
 	if p.cfg.PortRangeFile != "" {
@@ -287,6 +339,44 @@ func (p *NfqwsProbe) Start(ctx context.Context, profile int) error {
 	}
 	p.ss = ss
 	p.started = true
+	return nil
+}
+
+// AddWssizeIPs добавляет обнаруженные IPv4 Googlevideo в набор z2r_googlevideo4 во время активного WSSIZE-прогона.
+func (p *NfqwsProbe) AddWssizeIPs(ctx context.Context, ips []string) error {
+	if len(ips) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.started || !p.useWssize {
+		return nil
+	}
+	if p.addedWssizeIPs == nil {
+		p.addedWssizeIPs = make(map[string]struct{})
+	}
+	var fresh []string
+	for _, raw := range ips {
+		a, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil || !a.Is4() || !a.IsGlobalUnicast() || a.IsPrivate() {
+			continue
+		}
+		ip := a.String()
+		if _, dup := p.addedWssizeIPs[ip]; dup {
+			continue
+		}
+		p.addedWssizeIPs[ip] = struct{}{}
+		fresh = append(fresh, ip)
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	if err := firewall.NewWssize(p.wsCfg, p.cfg.Runner).AddIPs(ctx, fresh); err != nil {
+		for _, ip := range fresh {
+			delete(p.addedWssizeIPs, ip)
+		}
+		return err
+	}
 	return nil
 }
 
@@ -413,6 +503,9 @@ func (p *NfqwsProbe) stopLocked(_ context.Context) error {
 	p.cmd = nil
 	p.pid = 0
 	p.started = false
+	p.useWssize = false
+	p.wsCfg = firewall.WssizeConfig{}
+	p.addedWssizeIPs = nil
 	if pid, perr := strconv.Atoi(readFirstLine(p.pidPath())); perr != nil || pid <= 0 || pid == trackedPID || !pidRunning(p.cfg.ProcRoot, pid) {
 		_ = os.Remove(p.pidPath())
 	}
@@ -450,6 +543,12 @@ func (p *NfqwsProbe) writeProbeLua(luaDir string) error {
 			if old != "" && old != probeOrch {
 				out = strings.ReplaceAll(out, old, probeOrch)
 			}
+		}
+		if name == "locked.lua" {
+			// В изолированном прогоне снимаем TTL-пропуск только у load_locked_tables,
+			// чтобы смена стратегии в locked.tsv/scopes подхватывалась мгновенно,
+			// а кэширование тяжёлых хостлистов через cache_ttl = 2 сохранялось.
+			out = probeLockedLoadSkipRe.ReplaceAllString(out, "${1}  -- probe: reload tmpfs lock tables immediately (cache_ttl stays active for hostlists)")
 		}
 		if err := fsutil.AtomicWriteFile(filepath.Join(luaDir, name), []byte(out), 0o644); err != nil {
 			return err
@@ -493,6 +592,173 @@ func (p *NfqwsProbe) RefreshSNIPin() {
 	_ = fsutil.AtomicWriteFile(filepath.Join(p.cfg.OrchestraDir, orchestra.SNIPoolPinFileName), []byte(ts), 0o644)
 }
 
+func normalizeProbeSpec(spec ProbeSpec) (ProbeSpec, error) {
+	if len(spec.Profiles) == 0 {
+		return ProbeSpec{}, fmt.Errorf("%w: пустой список профилей", ErrProbe)
+	}
+	seen := make(map[int]bool, len(spec.Profiles))
+	profiles := make([]int, 0, len(spec.Profiles))
+	for _, prof := range spec.Profiles {
+		if prof < 1 || prof > 4 {
+			return ProbeSpec{}, fmt.Errorf("%w: некорректный профиль %d", ErrProbe, prof)
+		}
+		if !seen[prof] {
+			seen[prof] = true
+			profiles = append(profiles, prof)
+		}
+	}
+	var useWsCopy *bool
+	if spec.UseWssize != nil {
+		v := *spec.UseWssize
+		useWsCopy = &v
+	}
+	hostsCopy := make(map[int][]string, len(spec.ProfileHosts))
+	for k, list := range spec.ProfileHosts {
+		hostsCopy[k] = append([]string(nil), list...)
+	}
+	return ProbeSpec{
+		Profiles:      profiles,
+		UseWssize:     useWsCopy,
+		ProfileHosts:  hostsCopy,
+		WssizeSeedIPs: append([]string(nil), spec.WssizeSeedIPs...),
+	}, nil
+}
+
+func specHasProfile(profiles []int, target int) bool {
+	for _, p := range profiles {
+		if p == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *NfqwsProbe) resolveWssizeConfig(spec ProbeSpec) (firewall.WssizeConfig, bool, error) {
+	if !specHasProfile(spec.Profiles, 2) {
+		return firewall.WssizeConfig{}, false, nil
+	}
+	ws, err := firewall.WssizeConfigFromGetter(p.cfg.Config.Get, p.cfg.Paths.ZatorRoot)
+	if err != nil {
+		return firewall.WssizeConfig{}, false, fmt.Errorf("%w: WSSIZE config: %v", ErrProbe, err)
+	}
+	use := ws.Active()
+	if spec.UseWssize != nil {
+		use = *spec.UseWssize
+	}
+	if !use {
+		return ws, false, nil
+	}
+	ws.Enable = true
+	ws.NFQWS2Enable = true
+	if strings.TrimSpace(p.cfg.Config.GetDefault("Z2R_WSSIZE_RAMP_MODE", "")) == "" {
+		ws.Mode = firewall.WssizeLite
+	}
+	return ws, true, nil
+}
+
+func (p *NfqwsProbe) wssizeRampParams() (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(p.cfg.Config.GetDefault("Z2R_WSSIZE_RAMP_MODE", "lite")))
+	if mode == "" {
+		mode = "lite"
+	}
+	wsize := strings.TrimSpace(p.cfg.Config.GetDefault("Z2R_WSSIZE_RAMP_WSIZE", "1"))
+	if wsize == "" {
+		wsize = "1"
+	}
+	scale := strings.TrimSpace(p.cfg.Config.GetDefault("Z2R_WSSIZE_RAMP_SCALE", "1"))
+	if scale == "" {
+		scale = "1"
+	}
+	open := strings.TrimSpace(p.cfg.Config.GetDefault("Z2R_WSSIZE_RAMP_OPEN", "1"))
+	if open == "" {
+		open = "1"
+	}
+	wsizeN, wsizeErr := strconv.Atoi(wsize)
+	scaleN, scaleErr := strconv.Atoi(scale)
+	openN, openErr := strconv.Atoi(open)
+	if (mode != "lite" && mode != "full") || wsizeErr != nil || scaleErr != nil || openErr != nil || wsizeN < 0 || wsizeN > 65535 || scaleN < 0 || scaleN > 14 || openN < 1 {
+		return "", fmt.Errorf("%w: invalid WSSIZE ramp parameters", ErrProbe)
+	}
+	return "mode=" + mode + ":wsize=" + wsize + ":scale=" + scale + ":open=" + open, nil
+}
+
+func (p *NfqwsProbe) extractProfileStrategyArgs(profile int) ([]string, error) {
+	block, ok := p.cfg.Config.AutoStandardBlock(strconv.Itoa(profile))
+	if !ok {
+		return nil, fmt.Errorf("%w: не найден стандартный профиль %d", ErrProbe, profile)
+	}
+	var out []string
+	for _, rawLine := range block.Lines {
+		for _, arg := range strings.Fields(strings.TrimSpace(rawLine)) {
+			if strings.HasPrefix(arg, "--import=") ||
+				(strings.HasPrefix(arg, "--lua-desync=") && probeStrategyArg.MatchString(arg)) ||
+				arg == "--in-range=x" || strings.HasPrefix(arg, "--payload=tls_client_hello,discord_ip_discovery") {
+				out = append(out, arg)
+			}
+		}
+	}
+	return out, nil
+}
+
+func defaultProfileDomains(profile int, overrides map[int][]string) string {
+	var defaults []string
+	switch profile {
+	case 1:
+		defaults = []string{"youtube.com"}
+	case 2:
+		defaults = []string{"googlevideo.com"}
+	case 4:
+		defaults = []string{"discord.com"}
+	}
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		h := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(raw, ".")))
+		if h == "" || strings.ContainsAny(h, " \t\r\n,;/\"'`$\\|&<>()") || seen[h] {
+			return
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	for _, d := range defaults {
+		add(d)
+	}
+	for _, d := range overrides[profile] {
+		add(d)
+	}
+	return strings.Join(out, ",")
+}
+
+func (p *NfqwsProbe) buildCombinedWssizeBlock(ws firewall.WssizeConfig, stratArgs []string) ([]string, error) {
+	wsParams, err := p.wssizeRampParams()
+	if err != nil {
+		return nil, err
+	}
+	block := []string{
+		"--filter-l3=ipv4", "--filter-tcp=443",
+		fmt.Sprintf("--filter-mark=0x%08x/0x%08x", ws.Marks.Wssize, ws.Marks.Wssize),
+		"--payload=tls_client_hello,http_req,http_reply,unknown,tls_server_hello",
+		"--out-range=-s34228", "--out-range=a", "--in-range=a", "--payload=all,empty",
+		"--lua-desync=wssize_ramp:" + wsParams,
+		"--in-range=-s32768",
+		"--lua-desync=circular_locked:key=2:allow_nohost=1:payload=tls_client_hello",
+	}
+	return append(block, stratArgs...), nil
+}
+
+func buildPlainProfileBlock(profile int, hostlistDomains string, stratArgs []string) []string {
+	block := []string{"--filter-tcp=443", "--filter-l7=tls"}
+	if hostlistDomains != "" {
+		block = append(block, "--hostlist-domains="+hostlistDomains)
+	}
+	block = append(block,
+		"--payload=tls_client_hello,http_req,http_reply,unknown,tls_server_hello",
+		"--out-range=-s34228", "--in-range=-s32768",
+		fmt.Sprintf("--lua-desync=circular_locked:key=%d:allow_nohost=1", profile),
+	)
+	return append(block, stratArgs...)
+}
+
 func (p *NfqwsProbe) buildArgs(luaDir string) ([]string, error) {
 	userName := p.cfg.User
 	if userName == "" {
@@ -503,9 +769,20 @@ func (p *NfqwsProbe) buildArgs(luaDir string) ([]string, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: пустой NFQWS2_OPT", ErrProbe)
 	}
-	if p.profile < 1 || p.profile > 4 {
-		return nil, fmt.Errorf("%w: некорректный профиль %d", ErrProbe, p.profile)
+
+	spec := p.spec
+	if len(spec.Profiles) == 0 && p.profile > 0 {
+		spec.Profiles = []int{p.profile}
 	}
+	spec, err := normalizeProbeSpec(spec)
+	if err != nil {
+		return nil, err
+	}
+	wsCfg, useWssize, err := p.resolveWssizeConfig(spec)
+	if err != nil {
+		return nil, err
+	}
+
 	var opt []string
 	if fileExists(filepath.Join(luaDir, "sni-pool.lua")) {
 		opt = append(opt, "--lua-init=@"+filepath.ToSlash(filepath.Join(luaDir, "sni-pool.lua")))
@@ -514,6 +791,10 @@ func (p *NfqwsProbe) buildArgs(luaDir string) ([]string, error) {
 		"--lua-init=@"+filepath.ToSlash(filepath.Join(luaDir, "locked.lua")),
 		"--lua-init=@"+filepath.ToSlash(filepath.Join(p.cfg.Paths.LuaDir, "fake-adapt.lua")),
 	)
+	if useWssize {
+		opt = append(opt, "--lua-init=@"+filepath.ToSlash(filepath.Join(p.cfg.Paths.LuaDir, "wssize-ramp.lua")))
+	}
+
 	lines := strings.Split(raw, "\n")
 	template, foundTemplate := false, false
 	for _, rawLine := range lines {
@@ -535,58 +816,59 @@ func (p *NfqwsProbe) buildArgs(luaDir string) ([]string, error) {
 	if !foundTemplate || len(opt) == 0 || opt[len(opt)-1] != "--new" {
 		return nil, fmt.Errorf("%w: не найден общий TLS-шаблон", ErrProbe)
 	}
-	var wssizeArgs []string
-	wssizeIPFile := ""
-	if p.profile == 2 {
-		ws, err := firewall.WssizeConfigFromGetter(p.cfg.Config.Get, p.cfg.Paths.ZatorRoot)
+
+	var blocks [][]string
+	if len(spec.Profiles) == 1 {
+		prof := spec.Profiles[0]
+		stratArgs, err := p.extractProfileStrategyArgs(prof)
 		if err != nil {
-			return nil, fmt.Errorf("%w: WSSIZE config: %v", ErrProbe, err)
+			return nil, err
 		}
-		if ws.Active() {
-			wssizeIPFile = filepath.ToSlash(ws.IPFile)
-			mode := strings.ToLower(strings.TrimSpace(p.cfg.Config.GetDefault("Z2R_WSSIZE_RAMP_MODE", "lite")))
-			wsize := p.cfg.Config.GetDefault("Z2R_WSSIZE_RAMP_WSIZE", "1")
-			scale := p.cfg.Config.GetDefault("Z2R_WSSIZE_RAMP_SCALE", "1")
-			open := p.cfg.Config.GetDefault("Z2R_WSSIZE_RAMP_OPEN", "1")
-			wsizeN, wsizeErr := strconv.Atoi(wsize)
-			scaleN, scaleErr := strconv.Atoi(scale)
-			openN, openErr := strconv.Atoi(open)
-			if (mode != "lite" && mode != "full") || wsizeErr != nil || scaleErr != nil || openErr != nil || wsizeN < 0 || wsizeN > 65535 || scaleN < 0 || scaleN > 14 || openN < 1 {
-				return nil, fmt.Errorf("%w: invalid WSSIZE ramp parameters", ErrProbe)
+		if prof == 2 && useWssize {
+			wsBlock, err := p.buildCombinedWssizeBlock(wsCfg, stratArgs)
+			if err != nil {
+				return nil, err
 			}
-			opt = append(opt, "--lua-init=@"+filepath.ToSlash(filepath.Join(p.cfg.Paths.LuaDir, "wssize-ramp.lua")))
-			wssizeArgs = []string{
-				"--filter-l3=ipv4", "--filter-tcp=443",
-				fmt.Sprintf("--filter-mark=0x%08x/0x%08x", ws.Marks.Wssize, ws.Marks.Wssize),
-				"--payload=tls_client_hello,http_req,http_reply,unknown,tls_server_hello",
-				"--out-range=-s34228", "--out-range=a", "--in-range=a", "--payload=all,empty",
-				"--lua-desync=wssize_ramp:mode=" + mode + ":wsize=" + wsize + ":scale=" + scale + ":open=" + open,
-				"--new",
-			}
+			blocks = append(blocks, wsBlock)
+			blocks = append(blocks, buildPlainProfileBlock(2, "", stratArgs))
+		} else {
+			blocks = append(blocks, buildPlainProfileBlock(prof, "", stratArgs))
 		}
-	}
-	opt = append(opt, wssizeArgs...)
-	opt = append(opt, "--filter-tcp=443")
-	if p.profile == 2 && len(wssizeArgs) != 0 {
-		opt = append(opt, "--ipset="+wssizeIPFile)
-	}
-	opt = append(opt, "--filter-l7=tls",
-		"--payload=tls_client_hello,http_req,http_reply,unknown,tls_server_hello",
-		"--out-range=-s34228", "--in-range=-s32768",
-		fmt.Sprintf("--lua-desync=circular_locked:key=%d:allow_nohost=1", p.profile))
-	block, ok := p.cfg.Config.AutoStandardBlock(fmt.Sprintf("%d", p.profile))
-	if !ok {
-		return nil, fmt.Errorf("%w: не найден стандартный профиль %d", ErrProbe, p.profile)
-	}
-	for _, rawLine := range block.Lines {
-		for _, arg := range strings.Fields(strings.TrimSpace(rawLine)) {
-			if strings.HasPrefix(arg, "--import=") ||
-				(strings.HasPrefix(arg, "--lua-desync=") && probeStrategyArg.MatchString(arg)) ||
-				arg == "--in-range=x" || strings.HasPrefix(arg, "--payload=tls_client_hello,discord_ip_discovery") {
-				opt = append(opt, arg)
+	} else {
+		// Порядок приоритетов маршрутизации в nfqws2:
+		// 1) П2 (WSSIZE mark -> googlevideo.com), 2) П1 (youtube.com), 3) П4 (discord.com), 4) П3 (catch-all).
+		for _, prof := range []int{2, 1, 4, 3} {
+			if !specHasProfile(spec.Profiles, prof) {
+				continue
 			}
+			stratArgs, err := p.extractProfileStrategyArgs(prof)
+			if err != nil {
+				return nil, err
+			}
+			if prof == 2 {
+				if useWssize {
+					wsBlock, err := p.buildCombinedWssizeBlock(wsCfg, stratArgs)
+					if err != nil {
+						return nil, err
+					}
+					blocks = append(blocks, wsBlock)
+				}
+				hosts := defaultProfileDomains(2, spec.ProfileHosts)
+				blocks = append(blocks, buildPlainProfileBlock(2, hosts, stratArgs))
+				continue
+			}
+			hosts := defaultProfileDomains(prof, spec.ProfileHosts)
+			blocks = append(blocks, buildPlainProfileBlock(prof, hosts, stratArgs))
 		}
 	}
+
+	for i, blk := range blocks {
+		if i > 0 {
+			opt = append(opt, "--new")
+		}
+		opt = append(opt, blk...)
+	}
+
 	probeConfig := config.Parse(p.cfg.Config.String())
 	if err := probeConfig.SetNFQWS2Opt(strings.Join(opt, "\n")); err != nil {
 		return nil, fmt.Errorf("%w: build isolated NFQWS2_OPT: %v", ErrProbe, err)

@@ -873,3 +873,198 @@ func mustRead(t *testing.T, path string) []byte {
 	}
 	return b
 }
+
+type recordingMultiProbe struct {
+	recordingProbe
+	multiSpecs []ProbeSpec
+	addedIPs   []string
+}
+
+func (p *recordingMultiProbe) StartMulti(_ context.Context, spec ProbeSpec) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.multiSpecs = append(p.multiSpecs, spec)
+	p.starts = append(p.starts, spec.Profiles...)
+	return nil
+}
+
+func (p *recordingMultiProbe) AddWssizeIPs(_ context.Context, ips []string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.addedIPs = append(p.addedIPs, ips...)
+	return nil
+}
+
+func TestCoordinator_MultiProfileParallelAndWssizeOverride(t *testing.T) {
+	mp := &recordingMultiProbe{}
+	var wsChk *scripted
+	e := newCoordEnv(t, fullScenario, func(c *Config) {
+		c.Probe = mp
+		wsChk = newScripted(c.ProbeStore.(*orchestra.Store), map[string]string{
+			netcheck.URLYouTube: "1", gvTestURL: "2", netcheck.URLDiscord: "4",
+			"https://a.com/": "a.com", "https://b.org/": "b.org",
+		}, fullScenario)
+		c.WssizeChecker = wsChk
+	})
+	e.setPrev()
+
+	// Проверяем параллельный прогон при одновременной работе потоков (рандеву gv и yt).
+	gvEntered := make(chan struct{})
+	ytEntered := make(chan struct{})
+	wsChk.hook = func(call int, key string, _ int, ctx context.Context) {
+		if call == 1 && key == "2" {
+			close(gvEntered)
+			select {
+			case <-ytEntered:
+			case <-time.After(2 * time.Second):
+			case <-ctx.Done():
+			}
+		}
+	}
+	e.chk.hook = func(call int, key string, _ int, ctx context.Context) {
+		if call == 1 && key == "1" {
+			close(ytEntered)
+			select {
+			case <-gvEntered:
+			case <-time.After(2 * time.Second):
+			case <-ctx.Done():
+			}
+		}
+	}
+
+	useWs := true
+	p := fastParams()
+	p.UseWssize = &useWs
+	rep, err := e.c.Run(context.Background(), p)
+	if err != nil {
+		t.Fatalf("parallel Run: %v", err)
+	}
+	if rep.State != StateDone || rep.Completed != 18 || rep.Total != 18 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+	if rep.UseWssize == nil || !*rep.UseWssize || rep.RandomOrder {
+		t.Fatalf("report metadata mismatch: %+v", rep)
+	}
+	if len(mp.multiSpecs) != 1 {
+		t.Fatalf("expected 1 StartMulti call for full TCP run, got %d", len(mp.multiSpecs))
+	}
+	if mp.multiSpecs[0].UseWssize == nil || !*mp.multiSpecs[0].UseWssize {
+		t.Fatalf("expected UseWssize=true in StartMulti spec")
+	}
+	if len(wsChk.callLog()) != 4 {
+		t.Fatalf("expected WssizeChecker to handle all 4 GV checks, got %d", len(wsChk.callLog()))
+	}
+	e.wantLock("1", "tls", 3)
+	e.wantLock("2", "tls", 1)
+	e.wantLock("3", "tls", 2)
+}
+
+func TestCoordinator_MultiProfileRandomFIFORun(t *testing.T) {
+	mp := &recordingMultiProbe{}
+	seed := int64(12345)
+	e := newCoordEnv(t, fullScenario, func(c *Config) {
+		c.Probe = mp
+		c.RandSeed = &seed
+	})
+	e.setPrev()
+
+	useWs := false
+	p := fastParams()
+	p.UseWssize = &useWs
+	p.RandomOrder = true
+	rep, err := e.c.Run(context.Background(), p)
+	if err != nil {
+		t.Fatalf("random FIFO Run: %v", err)
+	}
+	if rep.State != StateDone || rep.Completed != 18 || rep.Total != 18 || !rep.RandomOrder {
+		t.Fatalf("unexpected random report: %+v", rep)
+	}
+	if rep.UseWssize == nil || *rep.UseWssize {
+		t.Fatalf("expected UseWssize=false, got %v", rep.UseWssize)
+	}
+	e.wantLock("1", "tls", 3)
+	e.wantLock("1", "http", 3)
+	e.wantLock("2", "tls", 1)
+	e.wantLock("3", "tls", 2)
+	e.wantLock("a.com", "tls", 3)
+	e.wantLock("b.org", "tls", 2)
+}
+
+func TestCoordinator_QuickProfile2UsesWssizeOverride(t *testing.T) {
+	mp := &recordingMultiProbe{}
+	var wsChk *scripted
+	e := newCoordEnv(t, fullScenario, func(c *Config) {
+		c.Probe = mp
+		wsChk = newScripted(c.ProbeStore.(*orchestra.Store), map[string]string{gvTestURL: "2"}, fullScenario)
+		c.WssizeChecker = wsChk
+	})
+	useWsFalse := false
+	repOff, err := e.c.Run(context.Background(), Params{QuickProfile: 2, TLSPref: netcheck.PrefBoth, UseWssize: &useWsFalse})
+	if err != nil || repOff.State != StateDone {
+		t.Fatalf("quick2 off: %v %+v", err, repOff)
+	}
+	if len(wsChk.callLog()) != 0 {
+		t.Fatalf("WssizeChecker must not run when UseWssize=false")
+	}
+	if mp.multiSpecs[0].UseWssize == nil || *mp.multiSpecs[0].UseWssize {
+		t.Fatalf("expected UseWssize=false in ProbeSpec")
+	}
+
+	useWsTrue := true
+	repOn, err := e.c.Run(context.Background(), Params{QuickProfile: 2, TLSPref: netcheck.PrefBoth, UseWssize: &useWsTrue})
+	if err != nil || repOn.State != StateDone {
+		t.Fatalf("quick2 on: %v %+v", err, repOn)
+	}
+	if len(wsChk.callLog()) != 4 || mp.multiSpecs[1].UseWssize == nil || !*mp.multiSpecs[1].UseWssize {
+		t.Fatalf("expected WssizeChecker & UseWssize=true for quick2 on")
+	}
+}
+
+type expiringMediaChecker struct {
+	*scripted
+}
+
+func (c *expiringMediaChecker) CheckGooglevideoMediaURLsWithTLS(ctx context.Context, targetURL string, media netcheck.YouTubeMedia, pref netcheck.TLSPref) netcheck.TargetResult {
+	if strings.Contains(media.AudioURL, "sig=expired") {
+		m := &netcheck.MediaProbe{Class: netcheck.MediaUnknown, Text: "expired", ResolverStatus: "signed_url_expired"}
+		return netcheck.TargetResult{Label: netcheck.LabelGooglevideo, Target: targetURL, Verdict: netcheck.VerdictUnknown, Text: "expired", Media: m}
+	}
+	return c.scripted.CheckGooglevideoMediaURLsWithTLS(ctx, targetURL, media, pref)
+}
+
+func TestCoordinator_MediaAutoRefreshOnExpiredURL(t *testing.T) {
+	mp := &recordingMultiProbe{}
+	resolveCalls := 0
+	var inner *scripted
+	e := newCoordEnv(t, fullScenario, func(c *Config) {
+		c.Probe = mp
+		c.MaxStrategy = tinyMax
+		inner = newScripted(c.ProbeStore.(*orchestra.Store), map[string]string{gvTestURL: "2"}, fullScenario)
+		c.WssizeChecker = &expiringMediaChecker{scripted: inner}
+		c.ResolveMedia = func(context.Context) (netcheck.YouTubeMedia, error) {
+			resolveCalls++
+			sig := "expired"
+			if resolveCalls >= 2 {
+				sig = "fresh"
+			}
+			return netcheck.YouTubeMedia{
+				VideoID:   netcheck.DefaultYouTubeVideoID,
+				AudioURL:  "https://rr1---sn-a.googlevideo.com/videoplayback?sig=" + sig + "&expire=1999999999",
+				VideoURL:  "https://rr2---sn-b.googlevideo.com/videoplayback?sig=" + sig + "&expire=1999999999",
+				AudioHost: "rr1---sn-a.googlevideo.com",
+				VideoHost: "rr2---sn-b.googlevideo.com",
+			}, nil
+		}
+	})
+	useWs := true
+	rep, err := e.c.Run(context.Background(), Params{QuickProfile: 2, TLSPref: netcheck.PrefBoth, UseWssize: &useWs})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if resolveCalls != 2 {
+		t.Fatalf("resolveCalls = %d, want 2 (initial + 1 auto-refresh)", resolveCalls)
+	}
+	if gv := worker(t, rep, WorkerGV); gv.OK != 1 || gv.Applied != "1" {
+		t.Fatalf("expected refreshed media check to succeed: %+v", gv)
+	}
+}

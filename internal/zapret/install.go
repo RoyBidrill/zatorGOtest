@@ -359,6 +359,14 @@ func stageRel(name, archDir string, lua bool) (string, bool) {
 		return path.Join(parts[start:]...), true
 	case "common", "init.d", "ipset":
 		return path.Join(parts[start:]...), true
+	case "blockcheck2.sh":
+		if len(parts) == start+1 {
+			return "blockcheck2.sh", true
+		}
+	case "blockcheck2.d":
+		if len(parts) > start+2 && parts[start+1] == "standard" {
+			return path.Join(parts[start:]...), true
+		}
 	case "files":
 		// files/fake из апстрима — запасной набор блобов
 		if len(parts) > start+1 && parts[start+1] == "fake" {
@@ -405,6 +413,50 @@ func commit(root, stage, archDir string, lua bool) error {
 		p := filepath.Join(root, filepath.FromSlash(rel))
 		if fileExists(p) {
 			_ = os.Chmod(p, 0o755)
+		}
+	}
+	if err := commitBlockcheck(root, stage); err != nil {
+		return err
+	}
+	return nil
+}
+
+func commitBlockcheck(root, stage string) error {
+	srcScript := filepath.Join(stage, "blockcheck2.sh")
+	if fileExists(srcScript) {
+		dstScript := filepath.Join(root, "blockcheck2.sh")
+		_ = os.Remove(dstScript)
+		if err := os.Rename(srcScript, dstScript); err != nil {
+			if err := copyFile(srcScript, dstScript, 0o755); err != nil {
+				return fmt.Errorf("zapret: %w", err)
+			}
+		}
+		if err := os.Chmod(dstScript, 0o755); err != nil {
+			return fmt.Errorf("zapret: %w", err)
+		}
+	}
+	srcStd := filepath.Join(stage, "blockcheck2.d", "standard")
+	if st, err := os.Stat(srcStd); err == nil && st.IsDir() {
+		dstParent := filepath.Join(root, "blockcheck2.d")
+		if err := os.MkdirAll(dstParent, 0o755); err != nil {
+			return fmt.Errorf("zapret: %w", err)
+		}
+		// Заменяем только blockcheck2.d/standard, не затрагивая blockcheck2.d/z4r.
+		dstStd := filepath.Join(dstParent, "standard")
+		if err := os.RemoveAll(dstStd); err != nil {
+			return fmt.Errorf("zapret: %w", err)
+		}
+		if err := os.Rename(srcStd, dstStd); err != nil {
+			if err := copyTree(srcStd, dstStd); err != nil {
+				return fmt.Errorf("zapret: %w", err)
+			}
+		}
+		if entries, err := os.ReadDir(dstStd); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".sh") {
+					_ = os.Chmod(filepath.Join(dstStd, e.Name()), 0o755)
+				}
+			}
 		}
 	}
 	return nil

@@ -20,9 +20,11 @@ func BindPortRangeDialer(first, last int) func(ctx context.Context, network, add
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		timeout := DefaultConnectTimeout
 		if dl, ok := ctx.Deadline(); ok {
-			if rem := time.Until(dl); rem > 0 && rem < timeout {
-				timeout = rem
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return nil, context.DeadlineExceeded
 			}
+			timeout = rem
 		}
 		d := net.Dialer{Timeout: timeout}
 		start := int(seq.Add(1)-1) % n

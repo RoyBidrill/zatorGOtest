@@ -624,6 +624,18 @@ func TestSupersweepEndpoints(t *testing.T) {
 	wantError(t, resp, out, 409, "Суперавтопрогон не запущен")
 	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "supersweep", "value", "explode")
 	wantStatus(t, resp, 400)
+
+	// Новые параметры use_wssize и random_order.
+	resp, out = e.post("/api/settings", "setting", "supersweep", "value", "start", "quick_profile", "2", "address", "googlevideo.com", "use_wssize", "0", "random_order", "1")
+	wantOK(t, resp, out)
+	if e.sweeper.params.UseWssize == nil || *e.sweeper.params.UseWssize || !e.sweeper.params.RandomOrder {
+		t.Errorf("use_wssize/random_order params = %+v", e.sweeper.params)
+	}
+	_ = e.sweeper.Cancel()
+	resp, _ = e.post("/api/settings", "setting", "supersweep", "value", "start", "use_wssize", "bad")
+	wantStatus(t, resp, 400)
+	resp, _ = e.post("/api/settings", "setting", "supersweep", "value", "start", "random_order", "bad")
+	wantStatus(t, resp, 400)
 }
 
 func TestSettings160QuicBlobsH3CurlAndConntrack(t *testing.T) {

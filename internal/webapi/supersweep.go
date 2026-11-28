@@ -78,26 +78,41 @@ func (s *Server) newSweeperLocked() (Sweeper, error) {
 	opts := netcheck.DefaultOptions()
 	opts.DialContext = netcheck.BindPortRangeDialer(
 		firewall.SuperSweepPortFirst, firewall.SuperSweepPortLast)
-	checker := netcheck.NewChecker(opts)
-	checker.Paths = s.paths
-	checker.MediaResolver = func(ctx context.Context, videoID string) (netcheck.YouTubeMedia, error) {
+	mediaResolver := func(ctx context.Context, videoID string) (netcheck.YouTubeMedia, error) {
 		// Innertube runs outside the test port range; only media GETs enter probe.
 		return netcheck.ResolveYouTubeMedia(ctx, videoID, netcheck.DefaultOptions())
 	}
+	checker := netcheck.NewChecker(opts)
+	checker.Paths = s.paths
+	checker.MediaResolver = mediaResolver
+
+	wsOpts := netcheck.WithWssizeMediaTimeouts(opts)
+	wsChecker := netcheck.NewChecker(wsOpts)
+	wsChecker.Paths = s.paths
+	wsChecker.MediaResolver = mediaResolver
+
 	if base, ok := s.checker.(*netcheck.Checker); ok {
 		checker.RedirectorURL = base.RedirectorURL
 		checker.DNS = base.DNS
 		checker.H3Env = base.H3Env
+		wsChecker.RedirectorURL = base.RedirectorURL
+		wsChecker.DNS = base.DNS
+		wsChecker.H3Env = base.H3Env
 	}
 
 	cfg := sweep.Config{
-		Dir:        s.sweepDir(),
-		ArchiveDir: paths.RuntimeTempDir(s.paths.ZatorRoot),
-		Paths:      s.paths,
-		Store:      s.store,
-		ProbeStore: probeStore,
-		Probe:      probe,
-		Checker:    checker,
+		Dir:           s.sweepDir(),
+		ArchiveDir:    paths.RuntimeTempDir(s.paths.ZatorRoot),
+		Paths:         s.paths,
+		Store:         s.store,
+		ProbeStore:    probeStore,
+		Probe:         probe,
+		Checker:       checker,
+		WssizeChecker: wsChecker,
+		WssizeDefault: func() bool {
+			ws, err := firewall.WssizeConfigFromGetter(cfgLive.Get, s.paths.ZatorRoot)
+			return err == nil && ws.Active()
+		},
 		ResolveMedia: func(ctx context.Context) (netcheck.YouTubeMedia, error) {
 			return checker.MediaResolver(ctx, netcheck.DefaultYouTubeVideoID)
 		},
@@ -188,6 +203,9 @@ func (s *Server) supersweepAction(p params) (map[string]any, error) {
 	}
 	switch action {
 	case "start":
+		if s.blockcheckRunningLocked() {
+			return nil, errf(http.StatusConflict, "Выполняется Blockcheck2: дождитесь окончания или отмените его")
+		}
 		scope, err := scopeParam(p)
 		if err != nil {
 			return nil, err
@@ -201,6 +219,20 @@ func (s *Server) supersweepAction(p params) (map[string]any, error) {
 			}
 			sp.QuickProfile = profile
 			sp.QuickAddress = p.Raw("address")
+		}
+		if raw := strings.ToLower(p.Get("use_wssize")); raw != "" {
+			val, ok := parseBoolFlagParam(raw)
+			if !ok {
+				return nil, errf(http.StatusBadRequest, "Параметр use_wssize должен быть 0 или 1")
+			}
+			sp.UseWssize = &val
+		}
+		if raw := strings.ToLower(p.Get("random_order")); raw != "" {
+			val, ok := parseBoolFlagParam(raw)
+			if !ok {
+				return nil, errf(http.StatusBadRequest, "Параметр random_order должен быть 0 или 1")
+			}
+			sp.RandomOrder = val
 		}
 		if inc := strings.ToLower(p.Get("include_quic")); inc == "1" || inc == "true" {
 			sp.IncludeQUIC = true

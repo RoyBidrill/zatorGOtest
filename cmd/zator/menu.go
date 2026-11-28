@@ -590,6 +590,13 @@ func menuSweep(r *bufio.Reader, out, errw io.Writer) int {
 		}
 		incQ, _ := menuConfirm(r, out, "Включить подбор Профиля 5 (YouTube QUIC HTTP/3, живой режим)?")
 		vals := map[string]string{"tls_pref": pref, "domain": domains}
+		wsChoice, _ := menuRead(r, out, "Использовать WSSIZE для Профиля 2 (1 — да, 0 — нет, Enter — из config): ")
+		if wsChoice == "1" || wsChoice == "0" {
+			vals["use_wssize"] = wsChoice
+		}
+		if rndOrd, _ := menuConfirm(r, out, "Случайный порядок проверок (общая FIFO-очередь)?"); rndOrd {
+			vals["random_order"] = "1"
+		}
 		if incQ {
 			vals["include_quic"] = "1"
 			rnd, _ := menuRead(r, out, "Число раундов QUIC на стратегию (1..5, Enter=1): ")
@@ -652,6 +659,15 @@ func menuSweep(r *bufio.Reader, out, errw io.Writer) int {
 		menuClearScreen(out)
 		fmt.Fprintf(out, "%s · scope %s\n\n", menuColor("96;1", "БЫСТРЫЙ ПОДБОР"), scope)
 		vals := map[string]string{"quick_profile": fmt.Sprint(p), "scope": scope, "tls_pref": pref}
+		if p == 2 {
+			wsChoice, _ := menuRead(r, out, "Использовать WSSIZE в тесте Профиля 2 (1 — да, 0 — нет, Enter — из config): ")
+			if wsChoice == "1" || wsChoice == "0" {
+				vals["use_wssize"] = wsChoice
+			}
+		}
+		if rndOrd, _ := menuConfirm(r, out, "Случайный порядок стратегий (FIFO)?"); rndOrd {
+			vals["random_order"] = "1"
+		}
 		if p != 5 {
 			vals["address"] = addr
 		} else if quicRounds != "" {

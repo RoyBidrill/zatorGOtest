@@ -356,3 +356,36 @@ func TestReport_ErrorRoundTripJSONTSVAndCLI(t *testing.T) {
 		t.Fatalf("empty error must be omitted from JSON: %s (%v)", cleanRaw, err)
 	}
 }
+
+func TestReadReport_MultiActiveWorkersAndOptions(t *testing.T) {
+	dir := fixtureDir(t, "running", true)
+	writeFile(t, filepath.Join(dir, "status"),
+		"state=running\nscope=default\nstarted=1700000000\nupdated=1700000100\nalive=yt,gv\nmulti_active=1\nuse_wssize=1\nrandom_order=1\n")
+	writeFile(t, filepath.Join(dir, "current.yt"), "https://www.youtube.com/\t3\n")
+	writeFile(t, filepath.Join(dir, "current.gv"), "https://gv/\t2\n")
+
+	rep, err := ReadReport(dir, ReportOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Phase != "yt,gv" || rep.UseWssize == nil || !*rep.UseWssize || !rep.RandomOrder {
+		t.Fatalf("unexpected multi_active header: %+v", rep)
+	}
+	yt, gv := rep.Workers[0], rep.Workers[1]
+	if yt.CurrentStrategy == nil || *yt.CurrentStrategy != 3 {
+		t.Fatalf("yt CurrentStrategy = %v, want 3", yt.CurrentStrategy)
+	}
+	if gv.CurrentStrategy == nil || *gv.CurrentStrategy != 2 {
+		t.Fatalf("gv CurrentStrategy = %v, want 2", gv.CurrentStrategy)
+	}
+
+	archive := t.TempDir()
+	writeFile(t, filepath.Join(archive, LastReportFile), rep.TSV())
+	saved, err := ReadReport(filepath.Join(t.TempDir(), "gone"), ReportOptions{ArchiveDir: archive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.UseWssize == nil || !*saved.UseWssize || !saved.RandomOrder {
+		t.Fatalf("saved metadata lost: %+v", saved)
+	}
+}

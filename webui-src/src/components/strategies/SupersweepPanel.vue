@@ -4,6 +4,7 @@ import { fetchSupersweep, supersweepCancel, supersweepStart } from '../../api/en
 import type { SupersweepPayload } from '../../api/types'
 import { busyActive, busyButton, withBusy } from '../../stores/busy'
 import { confirmDialog } from '../../stores/confirm'
+import { refreshWssizeRampSettings, wssizeRampSettings } from '../../stores/settings'
 import { refreshAll } from '../../stores/status'
 import { showToast } from '../../stores/toast'
 import Icon from '../ui/Icon.vue'
@@ -29,6 +30,9 @@ const domainsText = ref('')
 const tlsPref = ref('any')
 const includeQuic = ref(false)
 const quicRounds = ref(2)
+const useWssize = ref(false)
+const useWssizeTouched = ref(false)
+const randomOrder = ref(false)
 const quickProfile = ref(1)
 const quickAddressDefaults: Record<number, string> = {
   1: 'www.youtube.com',
@@ -44,9 +48,26 @@ const states = {
   idle: 'Нет прогона', starting: 'Подготовка', running: 'Выполняется', applying: 'Применение результатов',
   done: 'Завершён', cancelled: 'Отменён', interrupted: 'Прерван',
 }
+const phaseLabels: Record<string, string> = {
+  yt: 'YouTube (1)',
+  gv: 'Googlevideo (2)',
+  ds: 'Discord (4)',
+  rkn: 'Домены РКН (3)',
+  quic: 'YouTube QUIC (5)',
+  apply: 'Применение результатов',
+}
 const verdicts = { ok: 'Работает', warn: 'С предупреждением', fail: 'Не работает', unknown: 'Не проверено' }
 const stateLabel = computed(() => data.value ? states[data.value.state] : 'Загрузка...')
 const active = computed(() => !!data.value?.active)
+function formatPhase(phase: string): string {
+  if (!phase) return '-'
+  return phase
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => phaseLabels[part] || part)
+    .join(' + ')
+}
 const scopeOptions = computed(() => {
   const list = props.scopes?.length ? [...props.scopes] : ['default']
   if (!list.includes(runScope.value)) list.unshift(runScope.value)
@@ -74,6 +95,11 @@ let wasActive = false
 watch(() => props.scope, (v) => {
   if (v && !active.value) runScope.value = v
 }, { immediate: true })
+watch(() => wssizeRampSettings.value?.enabled, (enabled) => {
+  if (!useWssizeTouched.value && typeof enabled === 'boolean') {
+    useWssize.value = enabled
+  }
+}, { immediate: true })
 watch(quickProfile, (next, previous) => {
   const current = quickAddress.value.trim()
   if (!current || current === quickAddressDefaults[previous]) {
@@ -89,6 +115,8 @@ function valid(value: SupersweepPayload) {
     Object.prototype.hasOwnProperty.call(states, value.state) && ['none', 'live', 'saved'].includes(value.source) &&
     [value.started, value.updated, value.completed, value.total].every(count) &&
     text(value.scope) && text(value.phase) &&
+    (value.use_wssize === undefined || typeof value.use_wssize === 'boolean') &&
+    (value.random_order === undefined || typeof value.random_order === 'boolean') &&
     (value.error === undefined || text(value.error)) &&
     Array.isArray(value.workers) && value.workers.every((worker) => worker &&
       [worker.name, worker.label, worker.current_target, worker.greens, worker.warns, worker.applied].every(text) &&
@@ -143,10 +171,20 @@ function visibilityChanged() {
 }
 
 async function startRun() {
+  const details: string[] = []
+  if (includeQuic.value) {
+    details.push('в конце будет протестирован профиль 5 (QUIC) на живом nfqws2 — требуется h3-curl')
+  }
+  if (useWssize.value) {
+    details.push('для Googlevideo (профиль 2) включён wssize с повышенными таймаутами (8 с / 45 с / 15 с stall) и параллельным прогоном')
+  }
+  if (randomOrder.value) {
+    details.push('проверки профилей и доменов перемешаны в общую FIFO-очередь')
+  }
   const ok = await confirmDialog({
     title: 'Запустить суперсвип?',
-    message: includeQuic.value
-      ? 'Прогон подберёт стратегии для профилей 1-4, доменов РКН и в конце протестирует профиль 5 (QUIC) на живом nfqws2. Требуется h3-curl.'
+    message: details.length
+      ? `Прогон подберёт стратегии для профилей и доменов РКН, затем применит победителей (${details.join('; ')}).`
       : 'Прогон подберёт стратегии для профилей и доменов РКН, затем применит победителей. Это может занять несколько минут.',
   })
   if (!ok) return
@@ -158,6 +196,8 @@ async function startRun() {
         tls_pref: tlsPref.value,
         include_quic: includeQuic.value,
         quic_rounds: includeQuic.value ? quicRounds.value : undefined,
+        use_wssize: useWssize.value,
+        random_order: randomOrder.value,
       })
       showToast('Суперсвип запущен')
       emit('started')
@@ -189,6 +229,8 @@ async function startQuickRun() {
         quick_profile: quickProfile.value,
         address: quickAddress.value,
         quic_rounds: quickProfile.value === 5 ? quicRounds.value : undefined,
+        use_wssize: quickProfile.value === 2 ? useWssize.value : false,
+        random_order: quickProfile.value !== 5 ? randomOrder.value : false,
       })
       showToast('Быстрый подбор запущен')
       emit('started')
@@ -223,6 +265,9 @@ async function cancelRun() {
 onMounted(() => {
   mounted = true
   document.addEventListener('visibilitychange', visibilityChanged)
+  if (wssizeRampSettings.value === null) {
+    void refreshWssizeRampSettings().catch(() => undefined)
+  }
   void refresh()
 })
 onUnmounted(() => {
@@ -240,7 +285,7 @@ defineExpose({ refresh })
     <div v-if="active" class="notice-banner is-info" role="status">
       <span>
         Идёт подбор: <strong>{{ stateLabel }}</strong>
-        <template v-if="data?.phase"> · {{ data.phase }}</template>
+        <template v-if="data?.phase"> · {{ formatPhase(data.phase) }}</template>
         <span class="mono"> ({{ data?.completed ?? 0 }} / {{ data?.total ?? 0 }})</span>
       </span>
       <button
@@ -294,6 +339,25 @@ defineExpose({ refresh })
         </div>
       </div>
 
+      <div class="sweep-compare-grid" aria-label="Сравнение режимов SuperSweep">
+        <article class="sweep-compare-card" :class="{ 'is-active': sweepMode === 'full' }">
+          <strong>Полный прогон</strong>
+          <ul>
+            <li>Подбирает и автоматически применяет победителей сразу для профилей <strong>1–4</strong>, списка <strong>доменов РКН</strong> и (опционально) <strong>QUIC (5)</strong>.</li>
+            <li>Googlevideo (профиль 2, с <code>wssize</code> и повышенными таймаутами) идёт <strong>параллельно</strong> профилям 1, 4 и 3; доступна случайная FIFO-очередь.</li>
+            <li>Для комплексной настройки или обновления всех стратегий (~несколько минут).</li>
+          </ul>
+        </article>
+        <article class="sweep-compare-card" :class="{ 'is-active': sweepMode === 'quick' }">
+          <strong>Быстрый подбор</strong>
+          <ul>
+            <li>Точечно тестирует <strong>один выбранный профиль (1–5)</strong> на заданном домене или URL за ~30–120 с.</li>
+            <li>Флаг <code>wssize</code> доступен только для профиля 2 (Googlevideo); для профилей 1–4 можно перемешать стратегии в FIFO.</li>
+            <li>Удобен для быстрой проверки отдельного сайта, обновления одного сервиса или live-теста <code>QUIC</code> (5).</li>
+          </ul>
+        </article>
+      </div>
+
       <template v-if="sweepMode === 'full'">
         <div class="grid-2 sweep-form">
           <label class="field">
@@ -320,6 +384,37 @@ defineExpose({ refresh })
               placeholder="xhamster.com&#10;anidub.com&#10;amnezia.org"
             />
           </label>
+          <div class="field-full sweep-option-group">
+            <label class="toggle-row">
+              <span class="toggle-title">
+                <span>Использовать wssize в тесте (профиль 2 — Googlevideo)</span>
+                <span
+                  class="hint-pill"
+                  tabindex="0"
+                  title="Включает изолированный ipset z2r_googlevideo4 и wssize_ramp только для проверки Googlevideo без изменения основных правил zapret2."
+                  aria-label="Подсказка о флаге wssize"
+                >?</span>
+              </span>
+              <input
+                :checked="useWssize"
+                type="checkbox"
+                :disabled="busyActive || active"
+                @change="useWssize = ($event.target as HTMLInputElement).checked; useWssizeTouched = true"
+              >
+            </label>
+            <p class="sweep-option-hint">
+              Затрагивает только профиль 2 (Googlevideo media): активирует изолированный <code>wssize_ramp</code> и <code>z2r_googlevideo4</code>, повышает таймауты (connect 8 с, загрузка 45 с, stall 15 с), автообновляет протухшие URL и гоняет Googlevideo параллельно профилям 1, 4 и 3.
+            </p>
+          </div>
+          <div class="field-full sweep-option-group">
+            <label class="toggle-row">
+              <span>Случайный порядок проверок (общая FIFO-очередь)</span>
+              <input v-model="randomOrder" type="checkbox" :disabled="busyActive || active">
+            </label>
+            <p class="sweep-option-hint">
+              Перемешивает все задачи профилей 1–4 и доменов РКН в единую FIFO-очередь с сохранением защитной паузы между повторами одной цели.
+            </p>
+          </div>
           <label class="toggle-row" :class="{ 'field-full': !showQuicOptions }">
             <span>Включить QUIC (профиль 5, live-режим)</span>
             <input v-model="includeQuic" type="checkbox" :disabled="busyActive || active">
@@ -393,6 +488,42 @@ defineExpose({ refresh })
               :placeholder="quickProfile === 5 ? 'Необязательно (видеопоток YouTube QUIC)' : 'www.youtube.com'"
             >
           </label>
+          <div class="field-full sweep-option-group">
+            <label class="toggle-row" :class="{ 'is-disabled': quickProfile !== 2 }">
+              <span class="toggle-title">
+                <span>Использовать wssize в тесте (профиль 2 — Googlevideo)</span>
+                <span
+                  class="hint-pill"
+                  tabindex="0"
+                  title="Включает изолированный ipset z2r_googlevideo4 и wssize_ramp для быстрого теста Googlevideo без правки рабочих правил."
+                  aria-label="Подсказка о флаге wssize"
+                >?</span>
+              </span>
+              <input
+                :checked="quickProfile === 2 ? useWssize : false"
+                type="checkbox"
+                :disabled="busyActive || active || quickProfile !== 2"
+                @change="useWssize = ($event.target as HTMLInputElement).checked; useWssizeTouched = true"
+              >
+            </label>
+            <p class="sweep-option-hint">
+              <template v-if="quickProfile === 2">
+                Для профиля 2 (Googlevideo) повышает таймауты медиапотока (connect 8 с, загрузка 45 с, stall 15 с), изолированно включает <code>wssize_ramp</code> и автообновляет протухшие URL.
+              </template>
+              <template v-else>
+                Флаг <code>wssize</code> влияет только на профиль 2 (Googlevideo media). Для выбранного профиля не применяется.
+              </template>
+            </p>
+          </div>
+          <div v-if="quickProfile !== 5" class="field-full sweep-option-group">
+            <label class="toggle-row">
+              <span>Случайный порядок стратегий (FIFO-очередь)</span>
+              <input v-model="randomOrder" type="checkbox" :disabled="busyActive || active">
+            </label>
+            <p class="sweep-option-hint">
+              Перемешивает порядок стратегий выбранного профиля перед постановкой в очередь проверки.
+            </p>
+          </div>
         </div>
 
         <p v-if="showQuicOptions" class="notice-banner is-warn quic-live-warn" role="note">
@@ -426,6 +557,12 @@ defineExpose({ refresh })
         </div>
         <div class="actions">
           <span v-if="data" class="chip" :class="stateChipClass">{{ stateLabel }}</span>
+          <span v-if="data && (data.available || active) && typeof data.use_wssize === 'boolean'" class="chip" :class="{ 'is-info': data.use_wssize }">
+            {{ data.use_wssize ? 'WSSIZE: вкл' : 'WSSIZE: выкл' }}
+          </span>
+          <span v-if="data && (data.available || active) && data.random_order" class="chip is-info">
+            Случайный FIFO
+          </span>
           <span v-if="data" class="chip">
             {{ data.source === 'saved' ? 'Сохранённый отчёт' : data.source === 'live' ? 'Текущий отчёт' : 'Нет отчёта' }}
           </span>
@@ -455,7 +592,7 @@ defineExpose({ refresh })
       <template v-else-if="data">
         <div class="sweep-progress-block">
           <div class="sweep-progress-head">
-            <span>Фаза: <strong>{{ data.phase || '-' }}</strong></span>
+            <span>Фаза: <strong>{{ formatPhase(data.phase) }}</strong></span>
             <span class="mono">{{ data.completed }} / {{ data.total }} ({{ progressPct(data.completed, data.total) }}%)</span>
           </div>
           <div
@@ -548,6 +685,41 @@ defineExpose({ refresh })
 .sweep-form { margin-top: 0.25rem; }
 .field-full { grid-column: 1 / -1; }
 .sweep-form textarea { min-height: 4.5rem; }
+.sweep-option-group {
+  display: grid;
+  gap: 0.35rem;
+}
+.sweep-option-hint {
+  margin: 0;
+  padding-inline: 0.15rem;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.toggle-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+.hint-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--ink-2);
+  background: var(--surface);
+  cursor: help;
+}
+.toggle-row.is-disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
 .quic-live-warn { margin-top: 0.75rem; }
 .sweep-actions { margin-top: 0.85rem; }
 
@@ -643,4 +815,36 @@ defineExpose({ refresh })
 .domains-fold { margin-top: 0.9rem; }
 .domains-fold summary { cursor: pointer; font-size: 0.84rem; color: var(--ink-2); font-weight: 500; }
 .domains-result-list { margin-top: 0.55rem; }
+
+.sweep-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 0.65rem;
+  margin-bottom: 0.85rem;
+}
+.sweep-compare-card {
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+.sweep-compare-card.is-active {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.sweep-compare-card strong {
+  display: block;
+  margin-bottom: 0.35rem;
+  color: var(--ink);
+  font-size: 0.83rem;
+}
+.sweep-compare-card ul {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: grid;
+  gap: 0.2rem;
+}
 </style>

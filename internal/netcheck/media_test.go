@@ -1,6 +1,14 @@
 package netcheck
 
-import "testing"
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+)
 
 func TestClassifyMediaRange(t *testing.T) {
 	tests := []struct {
@@ -87,5 +95,70 @@ func TestAllMediaVersionsHaveNetworkFailure(t *testing.T) {
 	applyMediaToResult(&r, MediaProbe{Class: MediaFail, Text: "network failure"})
 	if r.Verdict != VerdictFail {
 		t.Fatalf("media fail verdict = %q", r.Verdict)
+	}
+}
+
+func TestWithWssizeMediaTimeoutsAndDefaults(t *testing.T) {
+	def := (Options{}).withDefaults()
+	if def.MediaConnectTimeout != DefaultMediaConnectTimeout || def.MediaMaxTime != DefaultMediaMaxTime || def.MediaStall != DefaultMediaStall {
+		t.Fatalf("default media timeouts = %v/%v/%v, want 5s/15s/10s", def.MediaConnectTimeout, def.MediaMaxTime, def.MediaStall)
+	}
+	ws := WithWssizeMediaTimeouts(Options{})
+	if ws.MediaConnectTimeout != WssizeMediaConnectTimeout || ws.MediaMaxTime != WssizeMediaMaxTime || ws.MediaStall != WssizeMediaStall {
+		t.Fatalf("wssize media timeouts = %v/%v/%v, want 8s/45s/15s", ws.MediaConnectTimeout, ws.MediaMaxTime, ws.MediaStall)
+	}
+}
+
+func TestProbeMediaSegmentAbortsOnStall(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-65535/1048576")
+		w.Header().Set("Content-Type", "audio/mp4")
+		w.Header().Set("Content-Length", "65536")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, 4096))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	dialer := &net.Dialer{}
+	opts := Options{
+		InsecureSkipVerify:  true,
+		MediaConnectTimeout: 2 * time.Second,
+		MediaMaxTime:        5 * time.Second,
+		MediaStall:          120 * time.Millisecond,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+	}
+	exp := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+	rawURL := "https://rr1---sn-a.googlevideo.com/videoplayback?sig=x&expire=" + exp
+	got := ProbeMediaSegment(context.Background(), rawURL, opts, 0, 65536, 1048576, "audio/mp4")
+	if got.State != DLCut || got.Err != ErrTimeout {
+		t.Fatalf("stalled probe = %+v, want State=cut Err=timeout", got)
+	}
+	if got.Size != 4096 {
+		t.Fatalf("read size = %d, want 4096", got.Size)
+	}
+}
+
+func TestCheckGooglevideoMediaURLsExpiredStatus(t *testing.T) {
+	past := strconv.FormatInt(time.Now().Add(-time.Hour).Unix(), 10)
+	checker := NewChecker(Options{})
+	res := checker.CheckGooglevideoMediaURLs(context.Background(), "https://rr0---sn-c.googlevideo.com/", YouTubeMedia{
+		VideoID:  DefaultYouTubeVideoID,
+		AudioURL: "https://rr1---sn-a.googlevideo.com/videoplayback?sig=x&expire=" + past,
+		VideoURL: "https://rr2---sn-b.googlevideo.com/videoplayback?sig=x&expire=" + past,
+	})
+	if res.Media == nil || res.Media.Class != MediaUnknown || res.Media.ResolverStatus != "expired_media_url" {
+		t.Fatalf("expired URL result = %+v", res.Media)
 	}
 }

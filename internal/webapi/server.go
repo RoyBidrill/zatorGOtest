@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/AloofLibra/zator/internal/app"
+	"github.com/AloofLibra/zator/internal/blockcheck"
 	"github.com/AloofLibra/zator/internal/config"
 	"github.com/AloofLibra/zator/internal/netcheck"
 	"github.com/AloofLibra/zator/internal/orchestra"
@@ -73,9 +74,20 @@ type Sweeper interface {
 	Running() bool
 }
 
+// Blockchecker — управление фоновым запуском blockcheck2 (реализует *blockcheck.Manager).
+type Blockchecker interface {
+	Start(ctx context.Context, p blockcheck.Params) error
+	Cancel() error
+	Install(ctx context.Context) (blockcheck.InstallResult, error)
+	Status() blockcheck.Status
+	Running() bool
+	SummaryPath() string
+}
+
 var (
-	_ NetChecker = (*netcheck.Checker)(nil)
-	_ Sweeper    = (*sweep.Coordinator)(nil)
+	_ NetChecker   = (*netcheck.Checker)(nil)
+	_ Sweeper      = (*sweep.Coordinator)(nil)
+	_ Blockchecker = (*blockcheck.Manager)(nil)
 )
 
 // Options — зависимости сервера. Нулевые поля заменяются реальными
@@ -92,6 +104,8 @@ type Options struct {
 	Checker NetChecker
 	// Sweeper — координатор суперавтопрогона. По умолчанию создаётся лениво.
 	Sweeper Sweeper
+	// Blockcheck — менеджер blockcheck2. По умолчанию создаётся лениво.
+	Blockcheck Blockchecker
 	// Provider — детектор провайдера. По умолчанию provider.New(paths).
 	Provider *provider.Detector
 	// CheckTimeout ограничивает один запрос check.cgi (по умолчанию 2 минуты).
@@ -124,6 +138,10 @@ type Server struct {
 	sweeper         Sweeper
 	sweeperInjected bool
 
+	bcMu       sync.Mutex
+	bc         Blockchecker
+	bcInjected bool
+
 	zapretRelMu    sync.Mutex
 	zapretRelCache *zapretReleasesCache
 	zapretHTTP     *http.Client
@@ -146,6 +164,8 @@ func New(opts Options) (*Server, error) {
 		now:             opts.Now,
 		sweeper:         opts.Sweeper,
 		sweeperInjected: opts.Sweeper != nil,
+		bc:              opts.Blockcheck,
+		bcInjected:      opts.Blockcheck != nil,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -205,6 +225,7 @@ var endpoints = map[string]endpoint{
 	"blob-upload":   (*Server).handleBlobUpload,
 	"custom":        (*Server).handleCustom,
 	"blobs":         (*Server).handleBlobs,
+	"blockcheck":    (*Server).handleBlockcheck,
 	"login":         (*Server).handleLogin,
 	"logout":        (*Server).handleLogout,
 }
@@ -442,12 +463,16 @@ func (s *Server) restartIfRunning(ctx context.Context) bool {
 	}
 	s.runtimeMu.Lock()
 	defer s.runtimeMu.Unlock()
-	if s.sweepRunningLocked() {
+	if s.sweepRunningLocked() || s.blockcheckRunningLocked() {
 		if s.app != nil {
+			msg := "рестарт отложен: идёт supersweep (config/args уже применены)"
+			if s.blockcheckRunningLocked() {
+				msg = "рестарт отложен: выполняется Blockcheck2 (config/args уже применены)"
+			}
 			if _, err := s.app.ApplyZapretRuntime(); err != nil {
-				s.app.WriteServiceWarnings([]string{"apply (supersweep): " + err.Error()})
+				s.app.WriteServiceWarnings([]string{"apply: " + err.Error()})
 			} else {
-				s.app.WriteServiceWarnings([]string{"рестарт отложен: идёт supersweep (config/args уже применены)"})
+				s.app.WriteServiceWarnings([]string{msg})
 			}
 		}
 		return false
@@ -484,8 +509,8 @@ func (s *Server) maybeRestart(ctx context.Context, p params) bool {
 	return s.restartIfRunning(ctx)
 }
 
-// Close stops an active SuperSweep run and waits briefly for probe cleanup
-// before daemon shutdown.
+// Close stops an active SuperSweep or Blockcheck2 run and waits briefly for
+// cleanup before daemon shutdown.
 func (s *Server) Close() {
 	if s == nil {
 		return
@@ -493,19 +518,36 @@ func (s *Server) Close() {
 	s.sweepMu.Lock()
 	sw := s.sweeper
 	s.sweepMu.Unlock()
-	if sw == nil || !sw.Running() {
-		return
+	if sw != nil && sw.Running() {
+		_ = sw.Cancel()
+		if waiter, ok := sw.(interface{ Wait() (sweep.Report, error) }); ok {
+			done := make(chan struct{})
+			go func() {
+				_, _ = waiter.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2500 * time.Millisecond):
+			}
+		}
 	}
-	_ = sw.Cancel()
-	if waiter, ok := sw.(interface{ Wait() (sweep.Report, error) }); ok {
-		done := make(chan struct{})
-		go func() {
-			_, _ = waiter.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(2500 * time.Millisecond):
+
+	s.bcMu.Lock()
+	bc := s.bc
+	s.bcMu.Unlock()
+	if bc != nil && bc.Running() {
+		_ = bc.Cancel()
+		if waiter, ok := bc.(interface{ Wait() (blockcheck.Status, error) }); ok {
+			done := make(chan struct{})
+			go func() {
+				_, _ = waiter.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+			}
 		}
 	}
 }

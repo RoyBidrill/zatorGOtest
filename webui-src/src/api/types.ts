@@ -250,6 +250,8 @@ export interface SupersweepPayload {
   phase: string
   completed: number
   total: number
+  use_wssize?: boolean
+  random_order?: boolean
   error?: string
   workers: {
     name: string
@@ -543,4 +545,66 @@ export interface ZapretSwitchResult {
   arch: string
   skipped?: boolean
   restarted?: boolean
+}
+
+export type BlockcheckState =
+  | 'idle'
+  | 'stopping_zapret'
+  | 'running'
+  | 'restoring_zapret'
+  | 'done'
+  | 'cancelled'
+  | 'error'
+
+export interface BlockcheckStatus {
+  state: BlockcheckState
+  running: boolean
+  installing?: boolean
+  installed: boolean
+  bash_found: boolean
+  z4r_ready: boolean
+  standard_ready: boolean
+  has_http_list: boolean
+  has_quic_list: boolean
+  script_path: string
+  summary_path: string
+  source_url?: string
+  target?: string
+  preset?: string
+  http: boolean
+  tls12: boolean
+  tls13: boolean
+  http3: boolean
+  started_at?: number
+  updated_at?: number
+  elapsed_sec: number
+  eta_sec?: number | null
+  progress_done: number
+  progress_total: number
+  percent: number
+  log_path?: string
+  log_tail?: string[]
+  summary?: string
+  summary_mtime?: number
+  error?: string
+  sweep_running: boolean
+}
+
+export interface BlockcheckStartPayload {
+  target: string
+  preset: 'z4r' | 'standard'
+  http: boolean
+  tls12: boolean
+  tls13: boolean
+  http3: boolean
+}
+
+export interface BlockcheckInstallResult {
+  ok: boolean
+  script_installed: boolean
+  standard_files: number
+  source: string
+  ref: string
+  offline?: boolean
+  warning?: string
 }

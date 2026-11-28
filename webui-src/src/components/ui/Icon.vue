@@ -3,6 +3,7 @@ export type IconName =
   | 'overview'
   | 'strategies'
   | 'sweep'
+  | 'blockcheck'
   | 'domains'
   | 'custom-strats'
   | 'blobs'
@@ -11,6 +12,7 @@ export type IconName =
   | 'refresh'
   | 'logout'
   | 'check'
+  | 'copy'
   | 'pencil'
   | 'trash'
   | 'plus'
@@ -172,6 +174,17 @@ defineProps<{ name: IconName }>()
 
     <template v-else-if="name === 'stop'">
       <rect x="6" y="6" width="12" height="12" rx="2" />
+    </template>
+
+    <template v-else-if="name === 'blockcheck'">
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+      <path d="m7.5 10 2.5 2-2.5 2" />
+      <path d="M12.5 14h4" />
+    </template>
+
+    <template v-else-if="name === 'copy'">
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5" />
     </template>
 
     <template v-else-if="name === 'shield'">

@@ -1,7 +1,7 @@
 import { api, downloadBlob, formBody } from './client'
 import type {
-  ApplyResult, BackupsPayload, CheckPayload, DomainsImportResult, DomainsListPayload,
-  ClientScopeMappingsPayload,
+  ApplyResult, BackupsPayload, BlockcheckInstallResult, BlockcheckStartPayload, BlockcheckStatus, CheckPayload,
+  ClientScopeMappingsPayload, DomainsImportResult, DomainsListPayload,
   FallbackSettings, IfacesSettings, LockResult, ModeSettingData, PortInfo, PortsSettings, ProfileInfo, ProviderSettings,
   ScopesPayload, StatePayload, StatusPayload, TlsBlobSettings, UdpGamesSettings, UpdateCheckResult,
   WgBlobSettings, WgStateSettings, Recommendations, SupersweepPayload, TelemetrySettings, WssizeRampSettings,
@@ -27,6 +27,8 @@ export const supersweepStart = (opts: {
   address?: string
   include_quic?: boolean
   quic_rounds?: number
+  use_wssize?: boolean
+  random_order?: boolean
 } = {}) => {
   const body: Record<string, string> = { setting: 'supersweep', value: 'start' }
   if (opts.scope) body.scope = opts.scope
@@ -36,6 +38,8 @@ export const supersweepStart = (opts: {
   if (opts.address?.trim()) body.address = opts.address.trim()
   if (opts.include_quic) body.include_quic = '1'
   if (opts.quic_rounds) body.quic_rounds = String(opts.quic_rounds)
+  if (opts.use_wssize !== undefined) body.use_wssize = opts.use_wssize ? '1' : '0'
+  if (opts.random_order !== undefined) body.random_order = opts.random_order ? '1' : '0'
   return api<{ ok: boolean; started?: boolean }>('/api/settings', formBody(body))
 }
 
@@ -329,6 +333,25 @@ export const sni = {
     customBlobsPost({ action: 'sni_set_write', name, list }),
   deleteSet: (name: string) =>
     customBlobsPost({ action: 'sni_set_delete', name }),
+}
+
+export const blockcheck = {
+  status: (signal?: AbortSignal) => api<BlockcheckStatus>('/api/blockcheck', { signal }),
+  start: (payload: BlockcheckStartPayload) =>
+    api<{ ok: boolean; started?: boolean }>('/api/blockcheck', formBody({
+      action: 'start',
+      target: payload.target.trim(),
+      preset: payload.preset,
+      http: payload.http ? '1' : '0',
+      tls12: payload.tls12 ? '1' : '0',
+      tls13: payload.tls13 ? '1' : '0',
+      http3: payload.http3 ? '1' : '0',
+    })),
+  cancel: () =>
+    api<{ ok: boolean; cancelled?: boolean }>('/api/blockcheck', formBody({ action: 'cancel' })),
+  install: () =>
+    api<BlockcheckInstallResult>('/api/blockcheck', formBody({ action: 'install' })),
+  download: () => downloadBlob('/api/blockcheck?action=download', 'blockcheck2_summary.txt'),
 }
 
 export type { ProfileInfo, PortInfo }

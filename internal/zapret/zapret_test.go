@@ -733,3 +733,51 @@ func TestCopyTreeSymlinkSafety(t *testing.T) {
 		t.Fatalf("expected ErrUnsafePath for escape symlink, got %v", err)
 	}
 }
+
+func TestDownloadAndInstallUnpacksBlockcheckAndPreservesZ4R(t *testing.T) {
+	ver := "1.0.9"
+	top := "zapret2-v" + ver
+	arch := buildArchive(t, top,
+		fakeFile{top + "/blockcheck2.sh", "#!/usr/bin/env bash\necho ok\n", 0o644},
+		fakeFile{top + "/blockcheck2.d/standard/def.inc", "# std def.inc\n", 0o644},
+		fakeFile{top + "/blockcheck2.d/standard/10-base.sh", "# std rule\n", 0o644},
+		fakeFile{top + "/blockcheck2.d/z4r/10-list.sh", "# archive z4r\n", 0o644},
+	)
+	srv := newServer(t, ver, arch, false, nil)
+	root := filepath.Join(t.TempDir(), "opt", "zapret2")
+	z4rFile := filepath.Join(root, "blockcheck2.d", "z4r", "10-list.sh")
+	if err := os.MkdirAll(filepath.Dir(z4rFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(z4rFile, []byte("# existing z4r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := DownloadAndInstall(context.Background(), Options{
+		Root: root, Arch: platform.ArchX86_64, Version: ver, ReleaseBase: srv.URL, Client: fastClient(),
+	}); err != nil {
+		t.Fatalf("DownloadAndInstall: %v", err)
+	}
+	scriptBody, err := os.ReadFile(filepath.Join(root, "blockcheck2.sh"))
+	if err != nil || !strings.Contains(string(scriptBody), "#!/usr/bin/env bash") {
+		t.Fatalf("blockcheck2.sh missing or invalid: %q, %v", scriptBody, err)
+	}
+	stdBody, err := os.ReadFile(filepath.Join(root, "blockcheck2.d", "standard", "10-base.sh"))
+	if err != nil || string(stdBody) != "# std rule\n" {
+		t.Fatalf("blockcheck2.d/standard/10-base.sh missing: %q, %v", stdBody, err)
+	}
+	defBody, err := os.ReadFile(filepath.Join(root, "blockcheck2.d", "standard", "def.inc"))
+	if err != nil || string(defBody) != "# std def.inc\n" {
+		t.Fatalf("blockcheck2.d/standard/def.inc missing: %q, %v", defBody, err)
+	}
+	gotZ4R, err := os.ReadFile(z4rFile)
+	if err != nil || string(gotZ4R) != "# existing z4r\n" {
+		t.Fatalf("blockcheck2.d/z4r was overwritten: %q, %v", gotZ4R, err)
+	}
+	if runtimeExecBit() {
+		st, _ := os.Stat(filepath.Join(root, "blockcheck2.sh"))
+		if st.Mode()&0o111 == 0 {
+			t.Fatal("blockcheck2.sh must be executable")
+		}
+	}
+}

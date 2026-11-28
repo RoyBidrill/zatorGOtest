@@ -14,12 +14,18 @@ import (
 
 // Значения по умолчанию (Z2R_TLS_* из netcheck.sh).
 const (
-	DefaultConnectTimeout  = 3 * time.Second
-	DefaultMaxTime         = 10 * time.Second
-	DefaultDownloadMaxTime = 10 * time.Second
-	DefaultDownloadStall   = 1 * time.Second
-	DefaultDownloadRange   = 65536
-	DefaultUserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
+	DefaultConnectTimeout      = 3 * time.Second
+	DefaultMaxTime             = 10 * time.Second
+	DefaultDownloadMaxTime     = 10 * time.Second
+	DefaultDownloadStall       = 1 * time.Second
+	DefaultDownloadRange       = 65536
+	DefaultMediaConnectTimeout = 5 * time.Second
+	DefaultMediaMaxTime        = 15 * time.Second
+	DefaultMediaStall          = 10 * time.Second
+	WssizeMediaConnectTimeout  = 8 * time.Second
+	WssizeMediaMaxTime         = 45 * time.Second
+	WssizeMediaStall           = 15 * time.Second
+	DefaultUserAgent           = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
 )
 
 // Вердикты проверки цели.

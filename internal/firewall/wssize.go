@@ -439,6 +439,47 @@ func (w *Wssize) AddIPs(ctx context.Context, raw []string) error {
 		seen[a] = struct{}{}
 		ips = append(ips, a)
 	}
+	return w.ensureKernelSetWithIPs(ctx, ips)
+}
+
+// EnsureSet ensures the Googlevideo kernel set exists and merges static IPs
+// from IPFile plus validated global IPv4 addresses from extraIPs without
+// installing or modifying any production firewall hooks.
+func (w *Wssize) EnsureSet(ctx context.Context, extraIPs []string) error {
+	c := w.cfg.withDefaults()
+	if !nftTableRe.MatchString(c.NftTable) {
+		return fmt.Errorf("%w: invalid nft table name %q", ErrWssizeInvalid, c.NftTable)
+	}
+	if !nftNameRe.MatchString(c.SetName) {
+		return fmt.Errorf("%w: invalid set name %q", ErrWssizeInvalid, c.SetName)
+	}
+	ips, err := c.ReadIPs()
+	if err != nil {
+		return err
+	}
+	seen := make(map[netip.Addr]struct{}, len(ips)+len(extraIPs))
+	for _, ip := range ips {
+		seen[ip] = struct{}{}
+	}
+	for _, raw := range extraIPs {
+		a, perr := netip.ParseAddr(strings.TrimSpace(raw))
+		if perr != nil || !a.Is4() || !a.IsGlobalUnicast() || a.IsPrivate() {
+			continue
+		}
+		if _, dup := seen[a]; dup {
+			continue
+		}
+		if len(ips) >= WssizeMaxIPs {
+			break
+		}
+		seen[a] = struct{}{}
+		ips = append(ips, a)
+	}
+	sort.Slice(ips, func(i, j int) bool { return ips[i].Less(ips[j]) })
+	return w.ensureKernelSetWithIPs(ctx, ips)
+}
+
+func (w *Wssize) ensureKernelSetWithIPs(ctx context.Context, ips []netip.Addr) error {
 	switch w.cfg.Backend {
 	case BackendNftables:
 		if _, err := w.r.LookPath("nft"); err != nil {
@@ -454,6 +495,9 @@ func (w *Wssize) AddIPs(ctx context.Context, raw []string) error {
 		}
 		if _, err := run(ctx, w.r, "ipset", "create", w.cfg.SetName, "hash:ip", "family", "inet", "timeout", "604800", "-exist"); err != nil {
 			return err
+		}
+		if len(ips) == 0 {
+			return nil
 		}
 		var b strings.Builder
 		for _, ip := range ips {

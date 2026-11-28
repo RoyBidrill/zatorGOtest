@@ -22,24 +22,39 @@ interface NavTab {
 }
 
 const route = useRoute()
+const blockcheckTab: NavTab = {
+  to: '/blockcheck',
+  name: 'blockcheck',
+  label: 'Blockcheck2',
+  hint: 'Диагностика nfqws2',
+  icon: 'blockcheck',
+}
 const primaryTabs: NavTab[] = [
   { to: '/', name: 'status', label: 'Обзор', hint: 'Состояние системы', icon: 'overview' },
   { to: '/strategies', name: 'strategies', label: 'Стратегии', hint: 'Профили и фиксации', icon: 'strategies' },
   { to: '/sweep', name: 'sweep', label: 'Подбор стратегий', hint: 'Supersweep', icon: 'sweep' },
   { to: '/domains', name: 'domains', label: 'Домены и списки', hint: 'Hostlist и Googlevideo', icon: 'domains' },
 ]
+const railPrimaryTabs: NavTab[] = [
+  primaryTabs[0],
+  primaryTabs[1],
+  primaryTabs[2],
+  blockcheckTab,
+  primaryTabs[3],
+]
 const extraTabs: NavTab[] = [
   { to: '/custom-strats', name: 'custom-strats', label: 'Свои стратегии', hint: 'Конструктор и импорт', icon: 'custom-strats' },
   { to: '/blobs-sni', name: 'blobs-sni', label: 'Блобы и SNI', hint: 'TLS/QUIC, пул SNI, файлы', icon: 'blobs' },
   { to: '/settings', name: 'settings', label: 'Настройки', hint: 'Система, сеть, диагностика', icon: 'settings' },
 ]
+const mobileMoreTabs: NavTab[] = [blockcheckTab, ...extraTabs]
 const themes: { id: ThemeMode; label: string }[] = [
   { id: 'auto', label: 'Системная' },
   { id: 'light', label: 'Светлая' },
   { id: 'dark', label: 'Тёмная' },
 ]
 const active = computed(() => String(route.name || 'status'))
-const title = computed(() => [...primaryTabs, ...extraTabs].find((tab) => tab.name === active.value)?.label || 'Обзор')
+const title = computed(() => [...railPrimaryTabs, ...extraTabs].find((tab) => tab.name === active.value)?.label || 'Обзор')
 const running = computed(() => Boolean(status.value?.zapret2_running))
 const releaseVersion = computed(() => {
   if (updateCheckState.value !== 'success' || !updateCheckResult.value?.update_available) return ''
@@ -136,7 +151,7 @@ onUnmounted(stopUpdateScheduler)
       </router-link>
       <div class="nav-caption">Управление</div>
       <nav class="nav" aria-label="Управление">
-        <router-link v-for="tab in primaryTabs" :key="tab.name" :to="tab.to" :class="{ 'is-active': active === tab.name }">
+        <router-link v-for="tab in railPrimaryTabs" :key="tab.name" :to="tab.to" :class="{ 'is-active': active === tab.name }">
           <Icon :name="tab.icon" class="icon-md" />
           <span><strong>{{ tab.label }}</strong><small>{{ tab.hint }}</small></span>
         </router-link>
@@ -192,12 +207,12 @@ onUnmounted(stopUpdateScheduler)
         <span>{{ tab.name === 'sweep' ? 'Подбор' : tab.name === 'domains' ? 'Домены' : tab.label }}</span>
       </router-link>
       <div class="mobile-more-wrap">
-        <button type="button" :class="{ 'is-active': ['custom-strats', 'blobs-sni', 'settings'].includes(active) }" aria-haspopup="menu" :aria-expanded="mobileMoreOpen" @click="mobileMoreOpen = !mobileMoreOpen">
+        <button type="button" :class="{ 'is-active': ['blockcheck', 'custom-strats', 'blobs-sni', 'settings'].includes(active) }" aria-haspopup="menu" :aria-expanded="mobileMoreOpen" @click="mobileMoreOpen = !mobileMoreOpen">
           <Icon name="more" class="icon-md" />
           <span>Ещё</span>
         </button>
         <div v-if="mobileMoreOpen" class="mobile-more-menu" role="menu">
-          <router-link v-for="tab in extraTabs" :key="tab.name" :to="tab.to" role="menuitem">
+          <router-link v-for="tab in mobileMoreTabs" :key="tab.name" :to="tab.to" role="menuitem">
             <Icon :name="tab.icon" class="icon-sm" />
             <span>{{ tab.label }}</span>
           </router-link>

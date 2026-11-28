@@ -80,8 +80,18 @@ NFQWS2_OPT="
 	if !containsArg(args, "--filter-mark=0x04000000/0x04000000") || !containsArg(args, "--lua-desync=wssize_ramp:mode=full:wsize=1:scale=2:open=1") {
 		t.Fatalf("WSSIZE probe options must match the primary queue: %v", args)
 	}
-	if !containsArg(args, "--lua-desync=circular_locked:key=2:allow_nohost=1") || !containsArg(args, "--ipset="+filepath.ToSlash(firewall.DefaultWssizeIPFile(p.ZatorRoot))) {
-		t.Fatalf("profile 2 strategy and Googlevideo set missing: %v", args)
+	if !containsArg(args, "--lua-desync=circular_locked:key=2:allow_nohost=1:payload=tls_client_hello") {
+		t.Fatalf("combined WSSIZE block must include circular_locked:key=2: %v", args)
+	}
+	// Проверяем, что wssize_ramp и circular_locked:key=2 в одном --new блоке (без --new между ними).
+	wsIdx, lockIdx := argIndex(args, "--lua-desync=wssize_ramp:mode=full:wsize=1:scale=2:open=1"), argIndex(args, "--lua-desync=circular_locked:key=2:allow_nohost=1:payload=tls_client_hello")
+	if wsIdx < 0 || lockIdx <= wsIdx {
+		t.Fatalf("unexpected index order ws=%d lock=%d: %v", wsIdx, lockIdx, args)
+	}
+	for i := wsIdx; i < lockIdx; i++ {
+		if args[i] == "--new" {
+			t.Fatalf("WSSIZE block must NOT be split by --new before circular_locked: %v", args)
+		}
 	}
 	for _, forbidden := range []string{"--hostlist=/profile1.txt", "--hostlist=/profile3.txt", "--lua-desync=circular_quality:key=2", "--lua-init=@/opt/zator/lua/client-scope-config.lua"} {
 		if containsArg(args, forbidden) {
@@ -118,6 +128,11 @@ func TestNfqwsProbeWriteProbeLua(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := `local LOCKED_PATH = "/opt/zator/state/orchestra/locked.tsv"
+local cache_ttl = 2
+local function load_locked_tables()
+  local now = os.time()
+  if now and (now - last_load) < cache_ttl then return end
+end
 local X = "/opt/zator/state/orchestra/foo"
 `
 	if err := os.WriteFile(filepath.Join(p.LuaDir, "locked.lua"), []byte(src), 0o644); err != nil {
@@ -168,6 +183,13 @@ NFQWS2_OPT="
 	}
 	if strings.Contains(string(got), productionOrchestraLuaPath) {
 		t.Fatal("production path still present")
+	}
+	if !strings.Contains(string(got), "local cache_ttl = 2") {
+		t.Fatalf("probe locked.lua must keep cache_ttl = 2 for hostlists: %s", got)
+	}
+	if strings.Contains(string(got), "if now and (now - last_load) < cache_ttl then return end") ||
+		!strings.Contains(string(got), "probe: reload tmpfs lock tables immediately") {
+		t.Fatalf("probe locked.lua load_locked_tables skip guard was not patched: %s", got)
 	}
 	manager, err := os.ReadFile(filepath.Join(luaDir, "strategy-lock-manager.lua"))
 	if err != nil {
@@ -248,12 +270,94 @@ func TestResolveProbeUserFallback(t *testing.T) {
 }
 
 func containsArg(args []string, want string) bool {
-	for _, a := range args {
+	return argIndex(args, want) >= 0
+}
+
+func argIndex(args []string, want string) int {
+	for i, a := range args {
 		if a == want {
-			return true
+			return i
 		}
 	}
-	return false
+	return -1
+}
+
+func TestNfqwsProbeBuildArgsWssizeOverrideAndMultiProfile(t *testing.T) {
+	p := paths.New(t.TempDir(), t.TempDir())
+	cfg := config.Parse(`FWTYPE=iptables
+NFQWS2_ENABLE=1
+Z2R_WSSIZE_RAMP_ENABLE=0
+NFQWS2_OPT="
+--blob=fake_default_tls:@/opt/zator/files/fake/tls.bin
+--template=z2r_tcp_tls_common
+--out-range=-s34228
+--payload=tls_client_hello
+--lua-desync=fake:blob=fake_default_tls:strategy=1
+--new
+#Z2R_AUTO_STANDARD_1_BEGIN
+--import=z2r_tcp_tls_common
+#Z2R_AUTO_STANDARD_1_END
+--new
+#Z2R_AUTO_STANDARD_2_BEGIN
+--import=z2r_tcp_tls_common
+#Z2R_AUTO_STANDARD_2_END
+--new
+#Z2R_AUTO_STANDARD_3_BEGIN
+--import=z2r_tcp_tls_common
+#Z2R_AUTO_STANDARD_3_END
+--new
+#Z2R_AUTO_STANDARD_4_BEGIN
+--lua-desync=fake:blob=fake_default_tls:strategy=1
+#Z2R_AUTO_STANDARD_4_END
+"
+`)
+	probe, err := NewNfqwsProbe(NfqwsProbeConfig{
+		Paths: p, Config: cfg, Runner: firewall.NewRecordingRunner(),
+		User: "nobody", UID: 65534, GID: 65534,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	luaDir := filepath.Join(probe.WorkDir(), "lua")
+
+	// UseWssize=true в multi-profile включает wssize_ramp (даже если в конфиге ENABLE=0) и задаёт порядок 2 -> 1 -> 4 -> 3.
+	useTrue := true
+	probe.spec = ProbeSpec{
+		Profiles:     []int{1, 2, 4, 3},
+		UseWssize:    &useTrue,
+		ProfileHosts: map[int][]string{1: {"youtu.be"}},
+	}
+	args, err := probe.buildArgs(luaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ValidateNfqws2Args(args); err != nil {
+		t.Fatalf("multi-profile args invalid: %v\n%v", err, args)
+	}
+	if !containsArg(args, "--lua-desync=wssize_ramp:mode=lite:wsize=1:scale=1:open=1") {
+		t.Fatalf("expected forced wssize_ramp lite defaults: %v", args)
+	}
+	idx2 := argIndex(args, "--lua-desync=circular_locked:key=2:allow_nohost=1")
+	idx1 := argIndex(args, "--hostlist-domains=youtube.com,youtu.be")
+	idx4 := argIndex(args, "--hostlist-domains=discord.com")
+	idx3 := argIndex(args, "--lua-desync=circular_locked:key=3:allow_nohost=1")
+	if idx2 < 0 || idx1 <= idx2 || idx4 <= idx1 || idx3 <= idx4 {
+		t.Fatalf("unexpected multi-profile block order (2=%d 1=%d 4=%d 3=%d): %v", idx2, idx1, idx4, idx3, args)
+	}
+
+	// UseWssize=false выключает wssize_ramp даже при ENABLE=1 в конфиге.
+	_ = cfg.Set("Z2R_WSSIZE_RAMP_ENABLE", "1")
+	useFalse := false
+	probe.spec = ProbeSpec{Profiles: []int{2}, UseWssize: &useFalse}
+	argsOff, err := probe.buildArgs(luaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range argsOff {
+		if strings.Contains(a, "wssize_ramp") || strings.Contains(a, "--filter-mark=") {
+			t.Fatalf("unexpected WSSIZE arg when disabled: %s", a)
+		}
+	}
 }
 
 func TestWriteProbeLuaIsolatesSNIPoolAndPin(t *testing.T) {
@@ -517,5 +621,64 @@ NFQWS2_OPT="
 	}
 	if exitMsg := probe.probeExitedErr(); !strings.Contains(exitMsg.Error(), "nfq_bind_queue: Permission denied") {
 		t.Fatalf("probeExitedErr missing log tail: %v", exitMsg)
+	}
+}
+
+func TestNfqwsProbeAddWssizeIPsDedupeAndLightweight(t *testing.T) {
+	runner := firewall.NewRecordingRunner("iptables", "ipset")
+	p := paths.New(t.TempDir(), t.TempDir())
+	cfg := config.Parse(`FWTYPE=iptables
+NFQWS2_OPT="--new"
+`)
+	probe, err := NewNfqwsProbe(NfqwsProbeConfig{
+		Paths:  p,
+		Config: cfg,
+		Runner: runner,
+		User:   "nobody",
+		UID:    65534,
+		GID:    65534,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe.started = true
+	probe.useWssize = true
+	probe.wsCfg = firewall.WssizeConfig{
+		Enable:       true,
+		NFQWS2Enable: true,
+		Backend:      firewall.BackendIptables,
+		Marks:        firewall.DefaultMarks(),
+		SetName:      firewall.WssizeSetName,
+		// Несуществующий IPFile доказывает, что AddWssizeIPs не перечитывает полный список.
+		IPFile: filepath.Join(t.TempDir(), "missing-googlevideo-ipv4.txt"),
+	}
+	probe.addedWssizeIPs = map[string]struct{}{"142.250.74.14": {}}
+
+	// Дубликаты, приватные и невалидные адреса не должны вызывать runner.
+	if err := probe.AddWssizeIPs(context.Background(), []string{
+		"142.250.74.14", "192.168.1.1", "10.0.0.1", "2001:db8::1", "bad-ip",
+	}); err != nil {
+		t.Fatalf("AddWssizeIPs dup/invalid: %v", err)
+	}
+	if len(runner.Lines()) != 0 {
+		t.Fatalf("expected zero runner calls for duplicate/non-global IPs, got %v", runner.Lines())
+	}
+
+	// Новый глобальный IPv4 добавляется через AddIPs; повторные дубликаты игнорируются.
+	if err := probe.AddWssizeIPs(context.Background(), []string{
+		"142.250.74.15", "142.250.74.15", "142.250.74.14",
+	}); err != nil {
+		t.Fatalf("AddWssizeIPs fresh: %v", err)
+	}
+	calls := runner.Calls()
+	if len(calls) < 2 || !strings.Contains(calls[1].Stdin, "add z2r_googlevideo4 142.250.74.15 -exist") {
+		t.Fatalf("expected fresh IP added via ipset stdin, calls: %#v", calls)
+	}
+	callsAfterFirst := len(runner.Lines())
+	if err := probe.AddWssizeIPs(context.Background(), []string{"142.250.74.15"}); err != nil {
+		t.Fatalf("AddWssizeIPs repeat: %v", err)
+	}
+	if len(runner.Lines()) != callsAfterFirst {
+		t.Fatalf("expected zero runner calls for cached IP on second call, got %d -> %d", callsAfterFirst, len(runner.Lines()))
 	}
 }

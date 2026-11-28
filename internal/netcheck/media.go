@@ -3,11 +3,13 @@ package netcheck
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -64,11 +66,9 @@ func probeMediaSegmentVersion(ctx context.Context, rawURL string, opts Options, 
 
 func probeMediaSegment(ctx context.Context, rawURL string, opts Options, offset, requested, total int64, expectedMIME string, version TLSVersion) Download {
 	opts = opts.withDefaults()
-	// Match the Bash media probe: curl --http1.1, 5s connect, 15s total,
-	// 10s low-speed window, and its YouTube app user agent.
-	opts.ConnectTimeout = 5 * time.Second
-	opts.DownloadMaxTime = 15 * time.Second
-	opts.DownloadStall = 10 * time.Second
+	opts.ConnectTimeout = opts.MediaConnectTimeout
+	opts.DownloadMaxTime = opts.MediaMaxTime
+	opts.DownloadStall = opts.MediaStall
 	opts.UserAgent = "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)"
 	out := Download{State: DLFail, Time: "-", Text: "invalid media range"}
 	_, err := validateYouTubeMediaURL(rawURL)
@@ -85,8 +85,8 @@ func probeMediaSegment(ctx context.Context, rawURL string, opts Options, offset,
 	end := offset + count - 1
 	current, _ := url.Parse(rawURL)
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, opts.DownloadMaxTime)
-	defer cancel()
+	tctx, tcancel := context.WithTimeout(ctx, opts.DownloadMaxTime)
+	defer tcancel()
 	for redirects := 0; redirects <= 2; redirects++ {
 		if _, err := validateYouTubeMediaURL(current.String()); err != nil {
 			return out
@@ -100,12 +100,14 @@ func probeMediaSegment(ctx context.Context, rawURL string, opts Options, offset,
 				return out
 			}
 		}
+		rctx, rcancel := context.WithCancel(tctx)
 		tr := opts.transport(minTLS, maxTLS, st)
 		tr.ForceAttemptHTTP2 = false
 		client := opts.client(tr)
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current.String(), nil)
+		req, err := http.NewRequestWithContext(rctx, http.MethodGet, current.String(), nil)
 		if err != nil {
+			rcancel()
 			tr.CloseIdleConnections()
 			return out
 		}
@@ -114,6 +116,7 @@ func probeMediaSegment(ctx context.Context, rawURL string, opts Options, offset,
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
 		resp, err := client.Do(req)
 		if err != nil {
+			rcancel()
 			tr.CloseIdleConnections()
 			out.Time = formatSeconds(time.Since(start))
 			out.Err = classify(err, st.connected.Load())
@@ -124,6 +127,7 @@ func probeMediaSegment(ctx context.Context, rawURL string, opts Options, offset,
 		if resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect {
 			loc, parseErr := current.Parse(resp.Header.Get("Location"))
 			resp.Body.Close()
+			rcancel()
 			tr.CloseIdleConnections()
 			if parseErr != nil || redirects == 2 {
 				out.Code = resp.StatusCode
@@ -140,19 +144,53 @@ func probeMediaSegment(ctx context.Context, rawURL string, opts Options, offset,
 		gotMIME := strings.ToLower(strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0]))
 		valid := resp.StatusCode == http.StatusPartialContent && resp.Header.Get("Content-Range") == wantRange && (expectedMIME == "" || gotMIME == strings.ToLower(expectedMIME)) && (resp.ContentLength < 0 || resp.ContentLength == count)
 		if valid {
-			n, readErr := io.CopyN(io.Discard, resp.Body, count)
-			out.Size = int(n)
-			if readErr == nil && n == count {
+			var stalled atomic.Bool
+			stallTimer := time.AfterFunc(opts.DownloadStall, func() {
+				stalled.Store(true)
+				rcancel()
+				_ = resp.Body.Close()
+			})
+			buf := make([]byte, 16*1024)
+			var totalRead int64
+			var readErr error
+			for totalRead < count {
+				limit := int64(len(buf))
+				if rem := count - totalRead; rem < limit {
+					limit = rem
+				}
+				n, rerr := resp.Body.Read(buf[:limit])
+				if n > 0 {
+					totalRead += int64(n)
+					stallTimer.Reset(opts.DownloadStall)
+				}
+				if rerr != nil {
+					readErr = rerr
+					break
+				}
+			}
+			stallTimer.Stop()
+			out.Size = int(totalRead)
+			switch {
+			case totalRead == count && (readErr == nil || errors.Is(readErr, io.EOF)):
 				out.State = DLOK
 				out.Text = "validated media range"
-			} else {
+			case stalled.Load():
 				out.State = DLCut
+				out.Err = ErrTimeout
+				out.Text = "media range stalled"
+			default:
+				out.State = DLCut
+				out.Err = classify(readErr, true)
+				if errors.Is(tctx.Err(), context.DeadlineExceeded) {
+					out.Err = ErrTimeout
+				}
 				out.Text = "incomplete media range"
 			}
 		} else {
 			out.Text = "media range headers did not match"
 		}
 		resp.Body.Close()
+		rcancel()
 		tr.CloseIdleConnections()
 		out.Time = formatSeconds(time.Since(start))
 		return out

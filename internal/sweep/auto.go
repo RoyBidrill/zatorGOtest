@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -56,8 +57,10 @@ type ProfileSweepConfig struct {
 	Protos  []string
 	// Label и URL — цель проверки.
 	Label, URL string
-	// Max — число стратегий (перебор 1..Max).
+	// Max — число стратегий профиля (перебор 1..Max при пустом Order).
 	Max int
+	// Order — необязательный порядок стратегий (если пуст — 1..Max).
+	Order []int
 	// TLSPref — требуемые версии TLS: any|12|13|both.
 	TLSPref netcheck.TLSPref
 	// Pause — интервал между проверками (включает Settle).
@@ -68,6 +71,8 @@ type ProfileSweepConfig struct {
 	MarkUnknown bool
 	// MediaURLs — Innertube URLs prepared before the isolated probe.
 	MediaURLs *netcheck.YouTubeMedia
+	// GetMediaURLs — динамический геттер актуальных media URLs (позволяет автообновление при долгом прогоне).
+	GetMediaURLs func() *netcheck.YouTubeMedia
 
 	// OnTry вызывается перед каждой пробой (текущая стратегия для WebUI).
 	OnTry func(strategy int)
@@ -107,7 +112,7 @@ type speedStat struct {
 	short    string
 }
 
-// fastest — стратегия с максимальной скоростью size/time (первая при равенстве).
+// fastest — стратегия с максимальной скоростью size/time (меньший номер при равенстве).
 func fastest(stats []speedStat) (speedStat, bool) {
 	var (
 		best speedStat
@@ -115,43 +120,111 @@ func fastest(stats []speedStat) (speedStat, bool) {
 		ok   bool
 	)
 	for _, s := range stats {
-		if s.time > 0 && float64(s.size)/s.time > max {
-			max = float64(s.size) / s.time
+		if s.time <= 0 {
+			continue
+		}
+		sp := float64(s.size) / s.time
+		if !ok || sp > max || (sp == max && s.strategy < best.strategy) {
+			max = sp
 			best, ok = s, true
 		}
 	}
 	return best, ok
 }
 
-// AutoSweepProfile перебирает стратегии 1..Max одного профиля: для каждой
+type profileResultAccumulator struct {
+	res       ProfileSweepResult
+	okStats   []speedStat
+	warnStats []speedStat
+}
+
+func (a *profileResultAccumulator) Add(tr TryResult, row ProgressRow) {
+	a.res.Rows = append(a.res.Rows, row)
+	dlStat := speedStat{strategy: tr.Strategy, size: dlSize(tr), time: dlSeconds(tr), short: tr.Short}
+	hasStat := tr.Target.Download != nil && dlStat.time > 0
+	switch tr.Verdict {
+	case TokenOK:
+		a.res.NOK++
+		a.res.Greens = append(a.res.Greens, tr.Strategy)
+		if tr.Full {
+			a.res.Fulls = append(a.res.Fulls, tr.Strategy)
+		}
+		if hasStat {
+			a.okStats = append(a.okStats, dlStat)
+		}
+	case TokenWarn:
+		a.res.NWarn++
+		a.res.Warns = append(a.res.Warns, tr.Strategy)
+		if hasStat {
+			a.warnStats = append(a.warnStats, dlStat)
+		}
+	case TokenUnknown:
+		a.res.NUnknown++
+	default:
+		a.res.NFail++
+	}
+}
+
+func (a *profileResultAccumulator) Finalize(expected int) ProfileSweepResult {
+	res := a.res
+	sort.Ints(res.Greens)
+	sort.Ints(res.Fulls)
+	sort.Ints(res.Warns)
+	res.Interrupted = len(res.Rows) < expected
+	switch {
+	case len(a.okStats) > 0:
+		w, _ := fastest(a.okStats)
+		res.Best, res.BestKind, res.BestShort = w.strategy, BestKindBest, w.short
+	case len(res.Greens) > 0:
+		res.Best, res.BestKind, res.BestShort = res.Greens[0], BestKindBest, "сервер ответил (без докачки)"
+	case len(res.Warns) > 0:
+		res.Best, res.BestKind, res.BestShort = res.Warns[0], BestKindWarn, "жёлтая (единственная без красных)"
+		if w, ok := fastest(a.warnStats); ok {
+			res.Best, res.BestShort = w.strategy, w.short
+		}
+	}
+	return res
+}
+
+// AutoSweepProfile перебирает стратегии 1..Max (или Order) одного профиля: для каждой
 // ставит пробный лок, проверяет цель, пишет строку прогресса и делает паузу.
 // Лучшая — самая быстрая зелёная; без докачки — первая зелёная; без зелёных —
 // жёлтая (BestKindWarn). Локи не восстанавливаются и не применяются —
 // это забота вызывающего (см. Coordinator). Отмена контекста — не ошибка:
 // результат помечается Interrupted. Ошибка записи лока прерывает прогон.
 func (e *Env) AutoSweepProfile(ctx context.Context, cfg ProfileSweepConfig) (ProfileSweepResult, error) {
-	var res ProfileSweepResult
+	var empty ProfileSweepResult
 	if err := e.validate(); err != nil {
-		return res, err
+		return empty, err
 	}
 	if cfg.Max < 1 {
-		return res, fmt.Errorf("%w: %d", ErrNoStrategies, cfg.Max)
+		return empty, fmt.Errorf("%w: %d", ErrNoStrategies, cfg.Max)
+	}
+	order := cfg.Order
+	if len(order) == 0 {
+		order = make([]int, cfg.Max)
+		for i := 0; i < cfg.Max; i++ {
+			order[i] = i + 1
+		}
 	}
 	target := strconv.Itoa(cfg.Profile)
-	var okStats, warnStats []speedStat
+	var acc profileResultAccumulator
 	var runErr error
 
-	s := 1
-	for ; s <= cfg.Max; s++ {
+	for idx, s := range order {
 		if ctx.Err() != nil {
 			break
 		}
 		if cfg.OnTry != nil {
 			cfg.OnTry(s)
 		}
+		mediaURLs := cfg.MediaURLs
+		if cfg.GetMediaURLs != nil {
+			mediaURLs = cfg.GetMediaURLs()
+		}
 		tr, err := e.Try(ctx, TryRequest{
 			Profile: cfg.Profile, Protos: cfg.Protos, Strategy: s,
-			Label: cfg.Label, URL: cfg.URL, TLSPref: cfg.TLSPref, MarkUnknown: cfg.MarkUnknown, MediaURLs: cfg.MediaURLs,
+			Label: cfg.Label, URL: cfg.URL, TLSPref: cfg.TLSPref, MarkUnknown: cfg.MarkUnknown, MediaURLs: mediaURLs,
 		})
 		if err != nil {
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -161,36 +234,12 @@ func (e *Env) AutoSweepProfile(ctx context.Context, cfg ProfileSweepConfig) (Pro
 		}
 
 		row := e.progressRow(target, tr)
-		res.Rows = append(res.Rows, row)
+		acc.Add(tr, row)
 		if cfg.OnRow != nil {
 			cfg.OnRow(row)
 		}
 
-		dlStat := speedStat{strategy: s, size: dlSize(tr), time: dlSeconds(tr), short: tr.Short}
-		hasStat := tr.Target.Download != nil && dlStat.time > 0
-		switch tr.Verdict {
-		case TokenOK:
-			res.NOK++
-			res.Greens = append(res.Greens, s)
-			if tr.Full {
-				res.Fulls = append(res.Fulls, s)
-			}
-			if hasStat {
-				okStats = append(okStats, dlStat)
-			}
-		case TokenWarn:
-			res.NWarn++
-			res.Warns = append(res.Warns, s)
-			if hasStat {
-				warnStats = append(warnStats, dlStat)
-			}
-		case TokenUnknown:
-			res.NUnknown++
-		default:
-			res.NFail++
-		}
-
-		if s < cfg.Max {
+		if idx < len(order)-1 {
 			pause := cfg.Pause - e.Settle // Settle входит в паузу
 			if pause < 0 {
 				pause = 0
@@ -206,22 +255,7 @@ func (e *Env) AutoSweepProfile(ctx context.Context, cfg ProfileSweepConfig) (Pro
 			}
 		}
 	}
-	// Проход полный, только если перебраны все стратегии.
-	res.Interrupted = s <= cfg.Max
-
-	switch {
-	case len(okStats) > 0:
-		w, _ := fastest(okStats)
-		res.Best, res.BestKind, res.BestShort = w.strategy, BestKindBest, w.short
-	case len(res.Greens) > 0:
-		res.Best, res.BestKind, res.BestShort = res.Greens[0], BestKindBest, "сервер ответил (без докачки)"
-	case len(res.Warns) > 0:
-		res.Best, res.BestKind, res.BestShort = res.Warns[0], BestKindWarn, "жёлтая (единственная без красных)"
-		if w, ok := fastest(warnStats); ok {
-			res.Best, res.BestShort = w.strategy, w.short
-		}
-	}
-	return res, runErr
+	return acc.Finalize(len(order)), runErr
 }
 
 func dlSize(tr TryResult) int {

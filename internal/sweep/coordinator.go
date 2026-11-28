@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,6 +45,12 @@ type Config struct {
 	ProbeStore Locker
 	// Checker — проверка цели (обычно *netcheck.Checker).
 	Checker TargetChecker
+	// WssizeChecker — проверка цели Профиля 2 при включённом WSSIZE
+	// (увеличенные таймауты 8с/45с/15с); если nil, используется Checker.
+	WssizeChecker TargetChecker
+	// WssizeDefault сообщает, включён ли wssize_ramp в живом конфиге
+	// (используется при Params.UseWssize == nil).
+	WssizeDefault func() bool
 	// ResolveMedia prepares signed YouTube audio/video URLs before the isolated
 	// nfqws2 probe is started; URLs stay in memory for this run only.
 	ResolveMedia func(context.Context) (netcheck.YouTubeMedia, error)
@@ -62,6 +70,8 @@ type Config struct {
 	// Sleep и Now подменяются в тестах.
 	Sleep SleepFunc
 	Now   func() time.Time
+	// RandSeed фиксирует перемешивание очереди в тестах (nil -> crypto/rand).
+	RandSeed *int64
 	// CancelPoll — период опроса cancel-файла (по умолчанию 200 мс).
 	CancelPoll time.Duration
 	// Logf — необязательный журнал (строки консоли прогона).
@@ -88,6 +98,12 @@ type Params struct {
 	IncludeQUIC bool
 	// QUICRounds задаёт число раундов QUIC-проверки на стратегию (1..5, по умолчанию 1).
 	QUICRounds int
+	// UseWssize управляет флагом wssize_ramp для Профиля 2 в изолированной пробе
+	// (nil — использовать настройку из config).
+	UseWssize *bool
+	// RandomOrder включает перебор проверок в случайном порядке через FIFO-очередь
+	// с per-target cooldown.
+	RandomOrder bool
 	// Scope — область локов ("" = default).
 	Scope string
 	// TLSPref — требование к версиям TLS: any|12|13|both.
@@ -323,11 +339,25 @@ type run struct {
 	targets        []DomainTarget
 	maxes          map[int]int
 	started        time.Time
-	state          State
-	alive          string
-	mediaURLs      *netcheck.YouTubeMedia
+	gvURL          string
+	useWssize      bool
 	profileResults map[string]ProfileSweepResult
 	rknResult      *RKNSweepResult
+
+	stateMu     sync.Mutex
+	state       State
+	alive       string
+	aliveSet    map[string]bool
+	multiActive bool
+
+	probeMu    sync.Mutex
+	probeMulti bool
+	probeSpec  ProbeSpec
+
+	mediaMu          sync.Mutex
+	mediaURLs        *netcheck.YouTubeMedia
+	lastMediaRefresh time.Time
+	mediaRefreshes   int
 
 	errMu  sync.Mutex
 	err    error
@@ -394,7 +424,15 @@ func (c *Coordinator) prepare(ctx context.Context, p Params) (*run, error) {
 	if err := c.acquireLock(); err != nil {
 		return nil, err
 	}
-	r := &run{c: c, p: p, targets: targets, maxes: maxes, started: c.now(), state: StateIdle}
+	r := &run{
+		c:        c,
+		p:        p,
+		targets:  targets,
+		maxes:    maxes,
+		started:  c.now(),
+		state:    StateIdle,
+		aliveSet: make(map[string]bool),
+	}
 	if err := os.RemoveAll(c.cfg.Dir); err != nil {
 		c.releaseLock()
 		return nil, err
@@ -553,14 +591,84 @@ func downloadState(download *netcheck.Download) string {
 func (r *run) path(name string) string { return filepath.Join(r.c.cfg.Dir, name) }
 
 func (r *run) setState(to State) error {
+	r.stateMu.Lock()
 	if !CanTransition(r.state, to) {
+		r.stateMu.Unlock()
 		return fmt.Errorf("%w: %s -> %s", ErrBadTransition, r.state, to)
 	}
 	r.state = to
-	return r.writeStatus()
+	err := r.writeStatusLocked()
+	r.stateMu.Unlock()
+	return err
 }
 
 func (r *run) writeStatus() error {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	return r.writeStatusLocked()
+}
+
+func (r *run) setAlive(workers ...string) {
+	r.stateMu.Lock()
+	r.aliveSet = make(map[string]bool, len(workers))
+	for _, w := range workers {
+		if w != "" {
+			r.aliveSet[w] = true
+		}
+	}
+	r.syncAliveStringLocked()
+	_ = r.writeStatusLocked()
+	r.stateMu.Unlock()
+}
+
+func (r *run) setSingleAlive(phase string) {
+	r.stateMu.Lock()
+	r.alive = phase
+	r.multiActive = false
+	r.aliveSet = make(map[string]bool)
+	if phase != "" {
+		for _, p := range strings.Split(phase, ",") {
+			if t := strings.TrimSpace(p); t != "" {
+				r.aliveSet[t] = true
+			}
+		}
+	}
+	_ = r.writeStatusLocked()
+	r.stateMu.Unlock()
+}
+
+func (r *run) addAlive(worker string) {
+	r.stateMu.Lock()
+	if r.aliveSet == nil {
+		r.aliveSet = make(map[string]bool)
+	}
+	r.aliveSet[worker] = true
+	r.syncAliveStringLocked()
+	_ = r.writeStatusLocked()
+	r.stateMu.Unlock()
+}
+
+func (r *run) removeAlive(worker string) {
+	r.stateMu.Lock()
+	delete(r.aliveSet, worker)
+	r.syncAliveStringLocked()
+	_ = r.writeStatusLocked()
+	r.stateMu.Unlock()
+}
+
+func (r *run) syncAliveStringLocked() {
+	order := []string{WorkerYT, WorkerGV, WorkerDS, WorkerRKN, WorkerQUIC}
+	var list []string
+	for _, name := range order {
+		if r.aliveSet[name] {
+			list = append(list, name)
+		}
+	}
+	r.alive = strings.Join(list, ",")
+	r.multiActive = len(list) > 1
+}
+
+func (r *run) writeStatusLocked() error {
 	var urls []string
 	for _, t := range r.targets {
 		urls = append(urls, t.URL)
@@ -575,6 +683,9 @@ func (r *run) writeStatus() error {
 		{"settle", strconv.Itoa(int(r.p.Settle.Seconds()))},
 		{"rkn_par", strconv.Itoa(r.p.RKNPar)},
 		{"alive", r.alive},
+		{"multi_active", b2s(r.multiActive)},
+		{"use_wssize", b2s(r.useWssize)},
+		{"random_order", b2s(r.p.RandomOrder)},
 		{"domains", strings.Join(urls, " ")},
 		{"error", sanitizeReportError(r.firstErr())},
 	})
@@ -662,7 +773,7 @@ func (r *run) execute(ctx context.Context) (Report, error) {
 	defer close(watchDone)
 
 	defer func() {
-		_ = c.cfg.Probe.Stop()
+		r.stopProbeWithRetry()
 		rep, _ := ReadReport(c.cfg.Dir, ReportOptions{Final: true})
 		if c.cfg.ArchiveDir != "" && rep.Available {
 			if err := fsutil.AtomicWriteFile(filepath.Join(c.cfg.ArchiveDir, LastReportFile), []byte(rep.TSV()), 0o644); err != nil {
@@ -674,39 +785,26 @@ func (r *run) execute(ctx context.Context) (Report, error) {
 
 	specs, phases := r.prepareWorkers(ctx)
 	if ctx.Err() == nil {
-		r.alive = strings.Join(phases, ",")
+		r.setSingleAlive(strings.Join(phases, ","))
 		if err := r.setState(StateRunning); err != nil {
 			return Report{}, err
 		}
 	}
 
 	cancelled := ctx.Err() != nil
-	for i, phase := range phases {
-		if ctx.Err() != nil {
-			cancelled = true
-			break
-		}
-		r.alive = phase
-		_ = r.writeStatus()
-		if err := r.runPhase(ctx, phase, specs); err != nil {
-			r.fail(err)
+	if !cancelled {
+		if mp, ok := c.cfg.Probe.(MultiProbe); ok && r.p.QuickProfile == 0 {
+			r.runMultiFull(ctx, mp, specs, phases)
+		} else {
+			r.runSequentialPhases(ctx, specs, phases)
 		}
 		if ctx.Err() != nil {
 			cancelled = true
-			break
-		}
-		r.settleWorker(phase)
-		if r.p.QuickProfile == 0 && phase != WorkerRKN && i < len(phases)-1 {
-			c.logf("Пауза между фазами: %s", r.p.PhasePause)
-			if err := r.sleep(ctx, r.p.PhasePause); err != nil {
-				cancelled = true
-				break
-			}
 		}
 	}
 
 	// До конца отката глушим отмену: откат и сводка не должны прерываться.
-	r.alive = ""
+	r.setSingleAlive("")
 	if cancelled {
 		_ = r.setState(StateCancelled)
 	} else {
@@ -718,8 +816,508 @@ func (r *run) execute(ctx context.Context) (Report, error) {
 	return rep, r.firstErr()
 }
 
+func (r *run) stopProbeWithRetry() {
+	var last error
+	for i := 0; i < 5; i++ {
+		last = r.c.cfg.Probe.Stop()
+		if last == nil {
+			return
+		}
+		r.c.logf("probe Stop retry %d: %v", i+1, last)
+		time.Sleep(200 * time.Millisecond)
+	}
+	if last != nil {
+		r.c.logf("probe Stop incomplete: %v", last)
+		_ = fsutil.AtomicWriteFile(r.path("cleanup_incomplete"), []byte(last.Error()+"\n"), 0o644)
+	}
+}
+
+func (r *run) runSequentialPhases(ctx context.Context, specs []workerSpec, phases []string) {
+	for i, phase := range phases {
+		if ctx.Err() != nil {
+			return
+		}
+		r.setSingleAlive(phase)
+		if err := r.runPhase(ctx, phase, specs); err != nil {
+			r.fail(err)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		r.settleWorker(phase)
+		if r.p.QuickProfile == 0 && phase != WorkerRKN && i < len(phases)-1 {
+			r.c.logf("Пауза между фазами: %s", r.p.PhasePause)
+			if err := r.sleep(ctx, r.p.PhasePause); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (r *run) startProbeForProfiles(ctx context.Context, profiles []int, specs []workerSpec) error {
+	mp, ok := r.c.cfg.Probe.(MultiProbe)
+	if !ok {
+		return r.c.cfg.Probe.Start(ctx, profiles[0])
+	}
+	useWs := r.useWssize
+	spec := ProbeSpec{
+		Profiles:      profiles,
+		UseWssize:     &useWs,
+		ProfileHosts:  r.buildProfileHosts(specs),
+		WssizeSeedIPs: r.seedWssizeIPs(ctx),
+	}
+	r.probeMu.Lock()
+	r.probeMulti = true
+	r.probeSpec = spec
+	r.probeMu.Unlock()
+	return mp.StartMulti(ctx, spec)
+}
+
+func (r *run) buildProfileHosts(specs []workerSpec) map[int][]string {
+	hosts := map[int][]string{}
+	addURLHost := func(profile int, rawURL string) {
+		if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+			if h := strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")); h != "" {
+				hosts[profile] = append(hosts[profile], h)
+			}
+		}
+	}
+	for _, s := range specs {
+		if s.profile == 1 || s.profile == 2 || s.profile == 4 {
+			addURLHost(s.profile, s.url)
+		}
+	}
+	if r.gvURL != "" {
+		addURLHost(2, r.gvURL)
+	}
+	if media := r.currentMediaURLs(); media != nil {
+		if media.AudioHost != "" {
+			hosts[2] = append(hosts[2], strings.ToLower(strings.TrimSuffix(media.AudioHost, ".")))
+		}
+		if media.VideoHost != "" {
+			hosts[2] = append(hosts[2], strings.ToLower(strings.TrimSuffix(media.VideoHost, ".")))
+		}
+	}
+	return hosts
+}
+
+func (r *run) seedWssizeIPs(ctx context.Context) []string {
+	if !r.useWssize {
+		return nil
+	}
+	// Разрешение DNS для реального ipset выполняем только при работе с реальным NfqwsProbe.
+	if _, ok := r.c.cfg.Probe.(*NfqwsProbe); !ok {
+		return nil
+	}
+	return resolveMediaIPv4s(ctx, r.currentMediaURLs())
+}
+
+func resolveMediaIPv4s(ctx context.Context, media *netcheck.YouTubeMedia) []string {
+	if media == nil {
+		return nil
+	}
+	var hosts []string
+	seenH := map[string]bool{}
+	for _, h := range []string{media.AudioHost, media.VideoHost} {
+		h = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(h, ".")))
+		if h == "" || !strings.Contains(h, ".") || seenH[h] {
+			continue
+		}
+		seenH[h] = true
+		hosts = append(hosts, h)
+	}
+	if len(hosts) == 0 {
+		return nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	seenIP := map[string]bool{}
+	var ips []string
+	for _, h := range hosts {
+		addrs, err := net.DefaultResolver.LookupIP(lctx, "ip4", h)
+		if err != nil {
+			continue
+		}
+		for _, ip := range addrs {
+			if ip4 := ip.To4(); ip4 != nil {
+				s := ip4.String()
+				if !seenIP[s] {
+					seenIP[s] = true
+					ips = append(ips, s)
+				}
+			}
+		}
+	}
+	return ips
+}
+
+func (r *run) runMultiFull(ctx context.Context, _ MultiProbe, specs []workerSpec, phases []string) {
+	hasQUIC := false
+	var quicSpec workerSpec
+	for _, p := range phases {
+		if p == WorkerQUIC {
+			hasQUIC = true
+		}
+	}
+	specByName := make(map[string]workerSpec, len(specs))
+	for _, s := range specs {
+		specByName[s.name] = s
+		if s.name == WorkerQUIC {
+			quicSpec = s
+		}
+	}
+
+	r.runMultiTCP(ctx, specByName)
+
+	if ctx.Err() == nil && hasQUIC {
+		r.setAlive(WorkerQUIC)
+		r.c.logf("=== Фаза %s (профиль 5, живой режим) ===", WorkerQUIC)
+		if err := r.runQUIC(ctx, quicSpec); err != nil {
+			r.fail(err)
+		}
+		r.removeAlive(WorkerQUIC)
+		if ctx.Err() == nil {
+			r.settleWorker(WorkerQUIC)
+		}
+	}
+}
+
+func (r *run) runMultiTCP(ctx context.Context, specByName map[string]workerSpec) {
+	tcpSpecs := []workerSpec{specByName[WorkerYT], specByName[WorkerGV], specByName[WorkerDS]}
+	if err := r.startProbeForProfiles(ctx, []int{2, 1, 4, 3}, tcpSpecs); err != nil {
+		r.fail(fmt.Errorf("%w: %v", ErrProbe, err))
+		return
+	}
+	defer r.stopProbeWithRetry()
+
+	r.c.logf("=== Многопрофильная изоляция активна (WSSIZE=%t, RandomFIFO=%t) ===", r.useWssize, r.p.RandomOrder)
+	if !r.p.RandomOrder {
+		gvSpec := specByName[WorkerGV]
+		nonWSSIZE := []string{WorkerYT, WorkerDS, WorkerRKN}
+		r.setAlive(WorkerGV, WorkerYT)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			defer r.removeAlive(WorkerGV)
+			r.c.logf("=== Поток A (WSSIZE=%t): %s (профиль 2) ===", r.useWssize, WorkerGV)
+			if err := r.runProfile(ctx, gvSpec); err != nil {
+				r.fail(err)
+				return
+			}
+			if ctx.Err() == nil {
+				r.settleWorker(WorkerGV)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for idx, phase := range nonWSSIZE {
+				if ctx.Err() != nil {
+					return
+				}
+				r.addAlive(phase)
+				r.c.logf("=== Поток B: %s (профиль %d) ===", phase, workerProfiles[phase])
+				var err error
+				if phase == WorkerRKN {
+					err = r.runRKN(ctx)
+				} else {
+					err = r.runProfile(ctx, specByName[phase])
+				}
+				r.removeAlive(phase)
+				if err != nil {
+					r.fail(err)
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				r.settleWorker(phase)
+				if idx < len(nonWSSIZE)-1 {
+					r.c.logf("Пауза между фазами (Поток B): %s", r.p.PhasePause)
+					if err := r.sleep(ctx, r.p.PhasePause); err != nil {
+						return
+					}
+				}
+			}
+		}()
+		wg.Wait()
+		return
+	}
+
+	r.runRandomFIFOLanes(ctx, specByName)
+}
+
+func (r *run) runRandomFIFOLanes(ctx context.Context, specByName map[string]workerSpec) {
+	tasks := r.buildFullQueueTasks(specByName)
+	q := NewTaskQueue(tasks, true, r.c.cfg.RandSeed)
+	expected := map[string]int{
+		WorkerGV:  r.maxes[2],
+		WorkerYT:  r.maxes[1],
+		WorkerDS:  r.maxes[4],
+		WorkerRKN: len(r.targets) * r.maxes[3],
+	}
+	accs := map[string]*profileResultAccumulator{
+		WorkerGV: {},
+		WorkerYT: {},
+		WorkerDS: {},
+	}
+	var rknCov []CoverageRow
+	var rknRows []ProgressRow
+
+	var accMu sync.Mutex
+	r.setAlive(WorkerGV, WorkerYT, WorkerDS, WorkerRKN)
+
+	finalizeWorker := func(name string) {
+		accMu.Lock()
+		if name == WorkerRKN {
+			if r.stateHasRKNResultLocked() {
+				accMu.Unlock()
+				return
+			}
+			covCopy := append([]CoverageRow(nil), rknCov...)
+			rowsCopy := append([]ProgressRow(nil), rknRows...)
+			accMu.Unlock()
+			ref := ""
+			if len(r.targets) > 0 {
+				ref = r.targets[0].Domain
+			}
+			res := RKNSweepResult{
+				Reference:   ref,
+				Interrupted: len(rowsCopy) < expected[WorkerRKN],
+				Coverage:    covCopy,
+				Rows:        rowsCopy,
+				Winner:      RKNWinners(len(r.targets), covCopy),
+			}
+			r.finishRKNWorker(ctx, res)
+			r.removeAlive(WorkerRKN)
+			return
+		}
+		acc := accs[name]
+		if acc == nil {
+			accMu.Unlock()
+			return
+		}
+		res := acc.Finalize(expected[name])
+		accs[name] = nil
+		accMu.Unlock()
+		r.finishProfileWorker(ctx, name, res)
+		r.removeAlive(name)
+	}
+
+	remainingByWorker := map[string]int{
+		WorkerGV:  expected[WorkerGV],
+		WorkerYT:  expected[WorkerYT],
+		WorkerDS:  expected[WorkerDS],
+		WorkerRKN: expected[WorkerRKN],
+	}
+
+	runLane := func(lane string) {
+		for ctx.Err() == nil {
+			task, wait, hasMore := q.PopReady(lane, r.c.now())
+			if !hasMore {
+				break
+			}
+			if wait > 0 {
+				if err := r.sleep(ctx, wait); err != nil {
+					break
+				}
+				continue
+			}
+
+			targetDisplay := task.URL
+			targetKeyProgress := strconv.Itoa(task.Profile)
+			if task.Worker == WorkerRKN {
+				targetDisplay = task.Domain
+				targetKeyProgress = task.Domain
+			}
+			_ = fsutil.AtomicWriteFile(r.path(currentFile(task.Worker)), []byte(targetDisplay+"\t"+strconv.Itoa(task.Strategy)+"\n"), 0o644)
+
+			req := TryRequest{
+				Profile:     task.Profile,
+				Domain:      task.Domain,
+				Protos:      task.Protos,
+				Strategy:    task.Strategy,
+				Label:       task.Label,
+				URL:         task.URL,
+				TLSPref:     r.p.TLSPref,
+				MarkUnknown: task.Worker == WorkerGV && r.p.MediaStatus != "" && r.p.MediaStatus != "ready",
+			}
+			if task.Worker == WorkerGV {
+				req.MediaURLs = r.currentMediaURLs()
+			}
+			env := r.env(task.Profile)
+			tr, err := env.Try(ctx, req)
+			if err != nil {
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					r.fail(err)
+				}
+				break
+			}
+			if task.Worker == WorkerRKN && tr.Verdict != TokenOK && tr.Verdict != TokenWarn {
+				tr.Verdict = TokenFail
+			}
+
+			row := env.progressRow(targetKeyProgress, tr)
+			_ = appendLine(r.path(progressFile(task.Worker)), row.TSV())
+			if task.Worker == WorkerRKN {
+				cov := CoverageRow{
+					Epoch: env.now().Unix(), Domain: task.Domain, Strategy: task.Strategy,
+					Token: tr.Verdict, DLSize: tr.DLBytes, Speed: int64(tr.Speed + 0.5),
+				}
+				r.stateMu.Lock()
+				_ = appendLine(r.path(fileCoverage), cov.TSV())
+				r.stateMu.Unlock()
+				accMu.Lock()
+				rknCov = append(rknCov, cov)
+				rknRows = append(rknRows, row)
+				accMu.Unlock()
+			} else {
+				accMu.Lock()
+				if acc := accs[task.Worker]; acc != nil {
+					acc.Add(tr, row)
+				}
+				accMu.Unlock()
+			}
+			_ = r.writeStatus()
+
+			cooldown := task.Pause
+			if task.Worker != WorkerRKN {
+				cooldown -= env.Settle
+				if cooldown < 0 {
+					cooldown = 0
+				}
+			}
+			if tr.Verdict == TokenOK && tr.Full && task.GreenPause > 0 {
+				cooldown = task.GreenPause
+			}
+			if cooldown > 0 {
+				q.MarkCooldown(task.TargetKey, r.c.now().Add(cooldown))
+				r.notePacing(task.Worker, task.Strategy, cooldown)
+			}
+
+			accMu.Lock()
+			remainingByWorker[task.Worker]--
+			left := remainingByWorker[task.Worker]
+			accMu.Unlock()
+			if left <= 0 {
+				finalizeWorker(task.Worker)
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); runLane(LaneWssize) }()
+	go func() { defer wg.Done(); runLane(LaneNormal) }()
+	wg.Wait()
+
+	// Финализация прерванных или оставшихся воркеров при отмене/ошибке.
+	for _, w := range []string{WorkerGV, WorkerYT, WorkerDS, WorkerRKN} {
+		finalizeWorker(w)
+	}
+}
+
+func (r *run) buildFullQueueTasks(specByName map[string]workerSpec) []ProbeTask {
+	var tasks []ProbeTask
+	if gv, ok := specByName[WorkerGV]; ok {
+		for s := 1; s <= gv.max; s++ {
+			tasks = append(tasks, ProbeTask{
+				Lane: LaneWssize, Worker: WorkerGV, Profile: gv.profile, Protos: gv.protos,
+				Label: gv.label, URL: gv.url, Strategy: s, TargetKey: WorkerGV,
+				Pause: gv.pause, GreenPause: r.p.GreenPause,
+			})
+		}
+	}
+	for _, name := range []string{WorkerYT, WorkerDS} {
+		sp, ok := specByName[name]
+		if !ok {
+			continue
+		}
+		for s := 1; s <= sp.max; s++ {
+			tasks = append(tasks, ProbeTask{
+				Lane: LaneNormal, Worker: sp.name, Profile: sp.profile, Protos: sp.protos,
+				Label: sp.label, URL: sp.url, Strategy: s, TargetKey: sp.name,
+				Pause: sp.pause, GreenPause: r.p.GreenPause,
+			})
+		}
+	}
+	max3 := r.maxes[3]
+	for _, t := range r.targets {
+		for s := 1; s <= max3; s++ {
+			tasks = append(tasks, ProbeTask{
+				Lane: LaneNormal, Worker: WorkerRKN, Profile: 3, Domain: t.Domain, Protos: []string{"tls"},
+				Label: t.Domain, URL: t.URL, Strategy: s, TargetKey: "rkn:" + t.Domain,
+				Pause: r.p.RKNPause, GreenPause: r.p.GreenPause,
+			})
+		}
+	}
+	return tasks
+}
+
+func (r *run) stateHasRKNResultLocked() bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	return r.rknResult != nil
+}
+
+func (r *run) finishProfileWorker(ctx context.Context, name string, res ProfileSweepResult) {
+	r.stateMu.Lock()
+	if r.profileResults == nil {
+		r.profileResults = make(map[string]ProfileSweepResult)
+	}
+	r.profileResults[name] = res
+	r.stateMu.Unlock()
+
+	_ = writeKV(r.path(bestFile(name)), kv{
+		{"best", numOrEmpty(res.Best)},
+		{"best_kind", res.BestKind},
+		{"best_short", res.BestShort},
+		{"greens", joinInts(res.Greens)},
+		{"fulls", joinInts(res.Fulls)},
+		{"warns", joinInts(res.Warns)},
+		{"n_ok", strconv.Itoa(res.NOK)},
+		{"n_warn", strconv.Itoa(res.NWarn)},
+		{"n_fail", strconv.Itoa(res.NFail)},
+		{"n_unknown", strconv.Itoa(res.NUnknown)},
+		{"interrupted", b2s(res.Interrupted)},
+	})
+	_ = os.WriteFile(r.path(doneFile(name)), nil, 0o644)
+	removeIfExists(r.path(currentFile(name)))
+	if ctx.Err() == nil {
+		r.settleWorker(name)
+	}
+}
+
+func (r *run) finishRKNWorker(ctx context.Context, res RKNSweepResult) {
+	r.stateMu.Lock()
+	r.rknResult = &res
+	r.stateMu.Unlock()
+
+	w := res.Winner
+	_ = writeKV(r.path(bestFile(WorkerRKN)), kv{
+		{"winner", numOrEmpty(w.OK)},
+		{"winner_cover", strconv.Itoa(w.OKCover)},
+		{"winner_total", strconv.Itoa(w.Total)},
+		{"warn_winner", numOrEmpty(w.Warn)},
+		{"warn_winner_cover", strconv.Itoa(w.WarnCover)},
+		{"reference", res.Reference},
+		{"interrupted", b2s(res.Interrupted)},
+	})
+	_ = os.WriteFile(r.path(doneFile(WorkerRKN)), nil, 0o644)
+	removeIfExists(r.path(currentFile(WorkerRKN)))
+	if ctx.Err() == nil {
+		r.settleWorker(WorkerRKN)
+	}
+}
+
 func (r *run) prepareWorkers(ctx context.Context) ([]workerSpec, []string) {
 	c := r.c
+	if r.p.UseWssize != nil {
+		r.useWssize = *r.p.UseWssize
+	} else if c.cfg.WssizeDefault != nil {
+		r.useWssize = c.cfg.WssizeDefault()
+	}
 	gvURL := "https://" + netcheck.FallbackClusterDomain + "/"
 	needMedia := r.p.QuickProfile == 2 || r.p.QuickProfile == 5 || r.p.QuickProfile == 0
 	if c.cfg.ResolveMedia != nil && needMedia && ctx.Err() == nil {
@@ -728,7 +1326,9 @@ func (r *run) prepareWorkers(ctx context.Context) ([]workerSpec, []string) {
 			r.p.MediaStatus = err.Error()
 			c.logf("YouTube media probe: UNKNOWN (%s)", r.p.MediaStatus)
 		} else {
+			r.mediaMu.Lock()
 			r.mediaURLs = &media
+			r.mediaMu.Unlock()
 			r.p.MediaStatus = "ready"
 			c.logf("YouTube media URLs готовы: audio=%s video=%s", media.AudioHost, media.VideoHost)
 		}
@@ -738,6 +1338,7 @@ func (r *run) prepareWorkers(ctx context.Context) ([]workerSpec, []string) {
 			gvURL = u
 		}
 	}
+	r.gvURL = gvURL
 	specs := r.specs(gvURL)
 	phases := append([]string(nil), Phases...)
 	if r.p.QuickProfile == 0 && r.p.IncludeQUIC {
@@ -859,18 +1460,75 @@ func (g guarded) CheckGooglevideoMediaURLs(ctx context.Context, targetURL string
 	return g.CheckGooglevideoMediaURLsWithTLS(ctx, targetURL, media, netcheck.PrefBoth)
 }
 
+func (r *run) currentMediaURLs() *netcheck.YouTubeMedia {
+	r.mediaMu.Lock()
+	defer r.mediaMu.Unlock()
+	if r.mediaURLs == nil {
+		return nil
+	}
+	cp := *r.mediaURLs
+	return &cp
+}
+
+func (r *run) refreshMediaURLs(ctx context.Context, failed netcheck.YouTubeMedia) (netcheck.YouTubeMedia, bool) {
+	if r.c.cfg.ResolveMedia == nil {
+		return netcheck.YouTubeMedia{}, false
+	}
+	r.mediaMu.Lock()
+	if r.mediaURLs != nil && (r.mediaURLs.AudioURL != failed.AudioURL || r.mediaURLs.VideoURL != failed.VideoURL) {
+		cur := *r.mediaURLs
+		r.mediaMu.Unlock()
+		return cur, true
+	}
+	now := r.c.now()
+	if r.mediaRefreshes >= 3 || (!r.lastMediaRefresh.IsZero() && now.Sub(r.lastMediaRefresh) < 30*time.Second) {
+		r.mediaMu.Unlock()
+		return netcheck.YouTubeMedia{}, false
+	}
+	r.mediaRefreshes++
+	r.lastMediaRefresh = now
+	r.mediaMu.Unlock()
+
+	fresh, err := r.c.cfg.ResolveMedia(ctx)
+	if err != nil {
+		r.c.logf("Не удалось обновить YouTube media URLs: %v", err)
+		return netcheck.YouTubeMedia{}, false
+	}
+	r.mediaMu.Lock()
+	r.mediaURLs = &fresh
+	r.mediaMu.Unlock()
+	if mp, ok := r.c.cfg.Probe.(MultiProbe); ok && r.useWssize {
+		if _, isReal := r.c.cfg.Probe.(*NfqwsProbe); isReal {
+			if ips := resolveMediaIPv4s(ctx, &fresh); len(ips) > 0 {
+				_ = mp.AddWssizeIPs(ctx, ips)
+			}
+		}
+	}
+	r.c.logf("Обновлены YouTube media URLs: audio=%s video=%s", fresh.AudioHost, fresh.VideoHost)
+	return fresh, true
+}
+
 func (g guarded) CheckGooglevideoMediaURLsWithTLS(ctx context.Context, targetURL string, media netcheck.YouTubeMedia, pref netcheck.TLSPref) netcheck.TargetResult {
 	checker, ok := g.inner.(MediaTargetChecker)
 	withTLS, tlsOK := g.inner.(MediaTargetCheckerWithTLS)
 	if !ok && !tlsOK {
 		return unknownMediaTarget(targetURL, media.VideoID, "media_checker_unavailable")
 	}
-	return g.withProbe(ctx, netcheck.LabelGooglevideo, targetURL, func() netcheck.TargetResult {
-		if tlsOK {
-			return withTLS.CheckGooglevideoMediaURLsWithTLS(ctx, targetURL, media, pref)
+	runOne := func(m netcheck.YouTubeMedia) netcheck.TargetResult {
+		return g.withProbe(ctx, netcheck.LabelGooglevideo, targetURL, func() netcheck.TargetResult {
+			if tlsOK {
+				return withTLS.CheckGooglevideoMediaURLsWithTLS(ctx, targetURL, m, pref)
+			}
+			return checker.CheckGooglevideoMediaURLs(ctx, targetURL, m)
+		})
+	}
+	res := runOne(media)
+	if ctx.Err() == nil && res.Media != nil && (res.Media.ResolverStatus == "signed_url_expired" || res.Media.ResolverStatus == "expired_media_url") {
+		if fresh, refreshed := g.r.refreshMediaURLs(ctx, media); refreshed {
+			return runOne(fresh)
 		}
-		return checker.CheckGooglevideoMediaURLs(ctx, targetURL, media)
-	})
+	}
+	return res
 }
 
 func unknownMediaTarget(targetURL, videoID, reason string) netcheck.TargetResult {
@@ -931,17 +1589,39 @@ func (g guarded) ensureHealthy(ctx context.Context) (bool, error) {
 		}
 	}
 	if recoverer, ok := probe.(probeReinstaller); ok {
+		g.r.probeMu.Lock()
+		if probe.Healthy(ctx) {
+			g.r.probeMu.Unlock()
+			return true, nil
+		}
 		lastErr = recoverer.Reinstall(ctx)
 		if lastErr == nil && probe.Healthy(ctx) {
+			g.r.probeMu.Unlock()
 			return true, nil
 		}
 		if lastErr == nil {
 			lastErr = ErrIsolationLost
 		}
+		g.r.probeMu.Unlock()
 	}
 	// Full restart remains a fallback for dead nfqws2 processes and nftables,
 	// whose transport cannot be reinstalled independently.
-	if startErr := probe.Start(ctx, g.profile); startErr == nil && probe.Healthy(ctx) {
+	g.r.probeMu.Lock()
+	defer g.r.probeMu.Unlock()
+	if probe.Healthy(ctx) {
+		return true, nil
+	}
+	var startErr error
+	if g.r.probeMulti {
+		if mp, ok := probe.(MultiProbe); ok {
+			startErr = mp.StartMulti(ctx, g.r.probeSpec)
+		} else {
+			startErr = probe.Start(ctx, g.profile)
+		}
+	} else {
+		startErr = probe.Start(ctx, g.profile)
+	}
+	if startErr == nil && probe.Healthy(ctx) {
 		return true, nil
 	} else if startErr != nil {
 		lastErr = startErr
@@ -950,14 +1630,47 @@ func (g guarded) ensureHealthy(ctx context.Context) (bool, error) {
 }
 
 func (r *run) env(profile int) *Env {
+	checker := r.c.cfg.Checker
+	if profile == 2 && r.useWssize && r.c.cfg.WssizeChecker != nil {
+		checker = r.c.cfg.WssizeChecker
+	}
 	return &Env{
 		Locks:   r.c.cfg.ProbeStore,
-		Checker: guarded{r: r, inner: r.c.cfg.Checker, profile: profile},
+		Checker: guarded{r: r, inner: checker, profile: profile},
 		Scope:   r.p.Scope,
 		Settle:  r.p.Settle,
 		Sleep:   r.c.cfg.Sleep,
 		Now:     r.c.cfg.Now,
 	}
+}
+
+func (r *run) shuffledOrder(max int) []int {
+	if max < 1 {
+		return nil
+	}
+	if !r.p.RandomOrder {
+		out := make([]int, max)
+		for i := range out {
+			out[i] = i + 1
+		}
+		return out
+	}
+	tasks := make([]ProbeTask, max)
+	for i := 0; i < max; i++ {
+		tasks[i] = ProbeTask{Strategy: i + 1}
+	}
+	shuffleTasks(tasks, r.c.cfg.RandSeed)
+	out := make([]int, max)
+	for i, t := range tasks {
+		out[i] = t.Strategy
+	}
+	return out
+}
+
+func (r *run) notePacing(worker string, strategy int, d time.Duration) {
+	r.stateMu.Lock()
+	_ = appendLine(r.path(filePacing), fmt.Sprintf("%s\t%d\t%d", worker, strategy, int(d.Seconds())))
+	r.stateMu.Unlock()
 }
 
 func (r *run) runPhase(ctx context.Context, phase string, specs []workerSpec) error {
@@ -972,24 +1685,10 @@ func (r *run) runPhase(ctx context.Context, phase string, specs []workerSpec) er
 		return r.runQUIC(ctx, spec)
 	}
 	probeProfile := workerProfiles[phase]
-	if err := r.c.cfg.Probe.Start(ctx, probeProfile); err != nil {
+	if err := r.startProbeForProfiles(ctx, []int{probeProfile}, specs); err != nil {
 		return fmt.Errorf("%w: профиль %d: %v", ErrProbe, probeProfile, err)
 	}
-	defer func() {
-		var last error
-		for i := 0; i < 5; i++ {
-			last = r.c.cfg.Probe.Stop()
-			if last == nil {
-				return
-			}
-			r.c.logf("probe Stop retry %d: %v", i+1, last)
-			time.Sleep(200 * time.Millisecond)
-		}
-		if last != nil {
-			r.c.logf("probe Stop incomplete: %v", last)
-			_ = fsutil.AtomicWriteFile(r.path("cleanup_incomplete"), []byte(last.Error()+"\n"), 0o644)
-		}
-	}()
+	defer r.stopProbeWithRetry()
 	r.c.logf("=== Фаза %s (профиль %d) ===", phase, probeProfile)
 
 	if phase == WorkerRKN {
@@ -1006,15 +1705,22 @@ func (r *run) runPhase(ctx context.Context, phase string, specs []workerSpec) er
 
 func (r *run) runProfile(ctx context.Context, s workerSpec) error {
 	env := r.env(s.profile)
-	var mediaURLs *netcheck.YouTubeMedia
+	var getMedia func() *netcheck.YouTubeMedia
+	var mediaArg *netcheck.YouTubeMedia
 	if s.name == WorkerGV {
-		mediaURLs = r.mediaURLs
+		getMedia = r.currentMediaURLs
+		mediaArg = r.currentMediaURLs()
+	}
+	var order []int
+	if r.p.RandomOrder {
+		order = r.shuffledOrder(s.max)
 	}
 	res, err := env.AutoSweepProfile(ctx, ProfileSweepConfig{
 		Name: s.name, Profile: s.profile, Protos: s.protos, Label: s.label, URL: s.url,
-		Max: s.max, TLSPref: r.p.TLSPref, Pause: s.pause, GreenPause: r.p.GreenPause,
-		MarkUnknown: s.name == WorkerGV && r.p.MediaStatus != "" && r.p.MediaStatus != "ready",
-		MediaURLs:   mediaURLs,
+		Max: s.max, Order: order, TLSPref: r.p.TLSPref, Pause: s.pause, GreenPause: r.p.GreenPause,
+		MarkUnknown:  s.name == WorkerGV && r.p.MediaStatus != "" && r.p.MediaStatus != "ready",
+		MediaURLs:    mediaArg,
+		GetMediaURLs: getMedia,
 		OnTry: func(n int) {
 			_ = fsutil.AtomicWriteFile(r.path(currentFile(s.name)), []byte(s.url+"\t"+strconv.Itoa(n)+"\n"), 0o644)
 		},
@@ -1023,13 +1729,15 @@ func (r *run) runProfile(ctx context.Context, s workerSpec) error {
 			_ = r.writeStatus()
 		},
 		OnPacing: func(n int, d time.Duration) {
-			_ = appendLine(r.path(filePacing), fmt.Sprintf("%s\t%d\t%d", s.name, n, int(d.Seconds())))
+			r.notePacing(s.name, n, d)
 		},
 	})
+	r.stateMu.Lock()
 	if r.profileResults == nil {
 		r.profileResults = make(map[string]ProfileSweepResult)
 	}
 	r.profileResults[s.name] = res
+	r.stateMu.Unlock()
 	bestKind := res.BestKind
 	_ = writeKV(r.path(bestFile(s.name)), kv{
 		{"best", numOrEmpty(res.Best)},
@@ -1056,14 +1764,15 @@ func (r *run) runQUIC(ctx context.Context, s workerSpec) error {
 		rounds = 1
 	}
 
+	media := r.currentMediaURLs()
 	var probeFn func(ctx context.Context, strategy int, rounds int) netcheck.TargetResult
 	if c.cfg.QUICProbe != nil {
 		probeFn = c.cfg.QUICProbe
 	} else {
 		st := netcheck.DetectH3Curl(c.cfg.Paths)
-		if !st.Found || r.mediaURLs == nil {
+		if !st.Found || media == nil {
 			reason := "h3-curl не установлен"
-			if st.Found && r.mediaURLs == nil {
+			if st.Found && media == nil {
 				reason = "не получен видеопоток YouTube"
 			}
 			c.logf("QUIC (профиль 5) пропущен: %s", reason)
@@ -1080,10 +1789,10 @@ func (r *run) runQUIC(ctx context.Context, s workerSpec) error {
 		if base, ok := c.cfg.Checker.(*netcheck.Checker); ok {
 			nc = base
 		}
-		media := *r.mediaURLs
+		mediaVal := *media
 		curlPath := st.Path
 		probeFn = func(pCtx context.Context, _ int, rnd int) netcheck.TargetResult {
-			return nc.CheckQUICMedia(pCtx, curlPath, media, rnd)
+			return nc.CheckQUICMedia(pCtx, curlPath, mediaVal, rnd)
 		}
 	}
 
@@ -1116,7 +1825,8 @@ func (r *run) runQUIC(ctx context.Context, s workerSpec) error {
 		}
 	}
 
-	for n := 1; n <= s.max; n++ {
+	quicOrder := r.shuffledOrder(s.max)
+	for idx, n := range quicOrder {
 		if ctx.Err() != nil {
 			res.Interrupted = true
 			break
@@ -1144,7 +1854,7 @@ func (r *run) runQUIC(ctx context.Context, s workerSpec) error {
 			tok = TokenOK
 			res.NOK++
 			res.Greens = append(res.Greens, n)
-			if res.Best == 0 || res.BestKind == BestKindWarn {
+			if res.Best == 0 || res.BestKind == BestKindWarn || (res.BestKind == BestKindBest && n < res.Best) {
 				res.Best = n
 				res.BestKind = BestKindBest
 				res.BestShort = tr.Text
@@ -1153,7 +1863,7 @@ func (r *run) runQUIC(ctx context.Context, s workerSpec) error {
 			tok = TokenWarn
 			res.NWarn++
 			res.Warns = append(res.Warns, n)
-			if res.Best == 0 {
+			if res.Best == 0 || (res.BestKind == BestKindWarn && n < res.Best) {
 				res.Best = n
 				res.BestKind = BestKindWarn
 				res.BestShort = tr.Text
@@ -1184,8 +1894,8 @@ func (r *run) runQUIC(ctx context.Context, s workerSpec) error {
 		_ = appendLine(r.path(progressFile(s.name)), row.TSV())
 		_ = r.writeStatus()
 
-		if n < s.max && s.pause > 0 {
-			_ = appendLine(r.path(filePacing), fmt.Sprintf("%s\t%d\t%d", s.name, n, int(s.pause.Seconds())))
+		if idx < len(quicOrder)-1 && s.pause > 0 {
+			r.notePacing(s.name, n, s.pause)
 			if err := r.sleep(ctx, s.pause); err != nil {
 				res.Interrupted = true
 				break
@@ -1198,10 +1908,12 @@ func (r *run) runQUIC(ctx context.Context, s workerSpec) error {
 		restoreNeeded = false
 	}
 
+	r.stateMu.Lock()
 	if r.profileResults == nil {
 		r.profileResults = make(map[string]ProfileSweepResult)
 	}
 	r.profileResults[s.name] = res
+	r.stateMu.Unlock()
 	_ = writeKV(r.path(bestFile(s.name)), kv{
 		{"best", numOrEmpty(res.Best)},
 		{"best_kind", res.BestKind},
@@ -1228,23 +1940,31 @@ func (r *run) runRKN(ctx context.Context) error {
 			yt[n] = row[3]
 		}
 	}
+	order := OrderStrategies(r.maxes[3], yt)
+	if r.p.RandomOrder {
+		order = r.shuffledOrder(r.maxes[3])
+	}
 	env := r.env(3)
 	res, err := env.SweepRKN(ctx, RKNSweepConfig{
-		Targets: r.targets, Max: r.maxes[3], Order: OrderStrategies(r.maxes[3], yt),
+		Targets: r.targets, Max: r.maxes[3], Order: order,
 		TLSPref: r.p.TLSPref, Pause: r.p.RKNPause, GreenPause: r.p.GreenPause,
 		OnTry: func(domain string, n int) {
 			_ = fsutil.AtomicWriteFile(r.path(currentFile(WorkerRKN)), []byte(domain+"\t"+strconv.Itoa(n)+"\n"), 0o644)
 		},
 		OnRow: func(row ProgressRow, cov CoverageRow) {
+			r.stateMu.Lock()
 			_ = appendLine(r.path(fileCoverage), cov.TSV())
+			r.stateMu.Unlock()
 			_ = appendLine(r.path(progressFile(WorkerRKN)), row.TSV())
 			_ = r.writeStatus()
 		},
 		OnPacing: func(n int, d time.Duration) {
-			_ = appendLine(r.path(filePacing), fmt.Sprintf("%s\t%d\t%d", WorkerRKN, n, int(d.Seconds())))
+			r.notePacing(WorkerRKN, n, d)
 		},
 	})
+	r.stateMu.Lock()
 	r.rknResult = &res
+	r.stateMu.Unlock()
 	w := res.Winner
 	_ = writeKV(r.path(bestFile(WorkerRKN)), kv{
 		{"winner", numOrEmpty(w.OK)},
@@ -1279,7 +1999,9 @@ func (r *run) setLocks(profile string, protos []string, strategy int) error {
 }
 
 func (r *run) noteApplied(kind, target string, strategy int) {
+	r.stateMu.Lock()
 	_ = appendLine(r.path(fileApplied), fmt.Sprintf("%s\t%s\t%d", kind, target, strategy))
+	r.stateMu.Unlock()
 }
 
 // settleWorker применяет результат завершённой фазы через orchestra.Store:
@@ -1291,10 +2013,13 @@ func (r *run) settleWorker(name string) {
 		return
 	}
 	pkey := workerProfiles[name]
+	r.stateMu.Lock()
 	profile, hasProfile := r.profileResults[name]
+	rknRes := r.rknResult
+	r.stateMu.Unlock()
 	best := map[string]string{}
 	if name == WorkerRKN {
-		if r.rknResult == nil {
+		if rknRes == nil {
 			best = readKV(r.path(bestFile(name)))
 		}
 	} else if !hasProfile {
@@ -1306,8 +2031,8 @@ func (r *run) settleWorker(name string) {
 	}
 
 	interrupted := best["interrupted"] == "1"
-	if name == WorkerRKN && r.rknResult != nil {
-		interrupted = r.rknResult.Interrupted
+	if name == WorkerRKN && rknRes != nil {
+		interrupted = rknRes.Interrupted
 	} else if hasProfile {
 		interrupted = profile.Interrupted
 	}
@@ -1318,14 +2043,14 @@ func (r *run) settleWorker(name string) {
 
 	var winner int
 	if name == WorkerRKN {
-		if r.rknResult != nil {
-			winner = r.rknResult.Winner.OK
+		if rknRes != nil {
+			winner = rknRes.Winner.OK
 		} else {
 			winner = atoi(best["winner"])
 		}
 		var coverage []CoverageRow
-		if r.rknResult != nil {
-			coverage = r.rknResult.Coverage
+		if rknRes != nil {
+			coverage = rknRes.Coverage
 		} else {
 			coverage = parseCoverage(readTSV(r.path(fileCoverage)))
 		}
