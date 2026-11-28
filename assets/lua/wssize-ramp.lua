@@ -71,6 +71,7 @@ function wssize_ramp(ctx, desync)
 			local acked = (tcp.th_ack - server.seq0 - 1) % 4294967296
 			if acked < 2147483648 and acked >= state.wssize_ramp_open then state.wssize_ramp_opened = true end
 		end
+		if state.wssize_ramp_opened and z2r_metrics_inc then z2r_metrics_inc("wssize_open") end
 	end
 	if not state.wssize_ramp_opened then
 		if tcp.th_win ~= state.wssize_ramp_wsize then tcp.th_win = state.wssize_ramp_wsize; return VERDICT_MODIFY end

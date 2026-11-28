@@ -752,7 +752,10 @@ local function z2r_clone_semantic_cut(clone, limit)
   local saved = z2r_clone_key_share_drop_pq(tdis)
   if #clone - saved <= limit then
     local ok2, cut = pcall(tls_reconstruct, tdis)
-    if ok2 and type(cut) == "string" and #cut > 0 and #cut <= limit then return cut end
+    if ok2 and type(cut) == "string" and #cut > 0 and #cut <= limit then
+      if z2r_metrics_poll and z2r_metrics_poll() then z2r_metrics_inc("clone_pq_cut") end
+      return cut
+    end
     return nil
   end
   for _, group in ipairs(Z2R_CLONE_CUT_GROUPS) do
@@ -776,7 +779,10 @@ local function z2r_clone_semantic_cut(clone, limit)
       saved = saved + removed
       if #clone - saved <= limit then
         local ok2, cut = pcall(tls_reconstruct, tdis)
-        if ok2 and type(cut) == "string" and #cut > 0 and #cut <= limit then return cut end
+        if ok2 and type(cut) == "string" and #cut > 0 and #cut <= limit then
+          if z2r_metrics_poll and z2r_metrics_poll() then z2r_metrics_inc("clone_sem_cut") end
+          return cut
+        end
         return nil
       end
     end
@@ -880,6 +886,7 @@ local function z2r_cached_clienthello(desync, options, key, slot, limit, per_key
   if limit > 0 and #clone > limit then
     local cut = z2r_clone_semantic_cut(clone, limit)
     if not cut then
+      if z2r_metrics_poll and z2r_metrics_poll() then z2r_metrics_inc("clone_fallback") end
       DLOG("fake_mode: clone "..#clone.."B over limit "..limit.."B, cut failed, keeping config blob profile="..key)
       return nil
     end
@@ -1037,6 +1044,9 @@ function blob_override_execute(desync, verdict, instance, profile_key)
   if sni == nil and (mode == "clone" or has_sni_first) and type(z2r_sni_pool_pick) == "function" then
     sni = z2r_sni_pool_pick(desync, profile_key)
   end
+  if sni and sni ~= "" and z2r_metrics_poll and z2r_metrics_poll() then
+    z2r_metrics_set_str("last_sni", sni)
+  end
   if (not mode and not name and not sni and not fake_arg and not native_clone) or not instance or not instance.arg then
     return plan_instance_execute(desync, verdict, instance)
   end
@@ -1188,11 +1198,17 @@ function circular_locked(ctx, desync)
   end
   local profile = (host and host ~= "") and host or base_profile
   if hostlist_has_host(desync.arg and desync.arg.exclude_hostlist, gate_host) then
+    if z2r_metrics_poll and z2r_metrics_poll() then
+      z2r_metrics_domain(desync, gate_host, base_profile, proto, 0, "excluded", "ok")
+    end
     DLOG("circular_locked: excluded by hostlist profile="..profile.." host="..tostring(gate_host))
     return circular_locked_passthrough(ctx, desync)
   end
   local exclude_substrings = desync.arg and desync.arg.exclude_substrings
   if exclude_substrings and substring_hostlist_matches_desync(desync, exclude_substrings, gate_host) then
+    if z2r_metrics_poll and z2r_metrics_poll() then
+      z2r_metrics_domain(desync, gate_host, base_profile, proto, 0, "excluded", "ok")
+    end
     DLOG("circular_locked: excluded by substring profile="..profile.." host="..tostring(gate_host))
     return circular_locked_passthrough(ctx, desync)
   end
@@ -1238,6 +1254,9 @@ function circular_locked(ctx, desync)
     end
   end
   if locked == 0 then
+    if z2r_metrics_poll and z2r_metrics_poll() then
+      z2r_metrics_domain(desync, gate_host or host, base_profile, proto, 0, "disabled", "ok")
+    end
     DLOG("circular_locked: profile disabled by lock 0 profile="..profile)
     return circular_locked_passthrough(ctx, desync)
   end
@@ -1286,6 +1305,9 @@ function circular_locked(ctx, desync)
 
   local verdict = VERDICT_PASS
   DLOG("circular_locked: current strategy "..hrec.nstrategy.." profile="..profile)
+  if z2r_metrics_poll and z2r_metrics_poll() then
+    z2r_metrics_domain(desync, gate_host or host, base_profile, proto, hrec.nstrategy, "desync", "ok")
+  end
   while true do
     local instance = plan_instance_pop(desync)
     if not instance then break end

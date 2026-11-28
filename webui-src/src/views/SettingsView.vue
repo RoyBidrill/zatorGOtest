@@ -8,16 +8,17 @@ import {
 import { busyActive, busyButton, withBusy } from '../stores/busy'
 import { confirmDialog } from '../stores/confirm'
 import {
-  fallbackSettings, ifacesSettings, modeSettings, ports, provider, settingsLoaded, telemetrySettings,
+  fallbackSettings, ifacesSettings, metricsSettings, modeSettings, ports, provider, settingsLoaded, telemetrySettings,
   tlsBlobSettings, udpGamesSettings, wgBlobSettings, wgStateSettings, wssizeRampSettings,
-  refreshFallbackSettings, refreshIfacesSettings, refreshModeSetting, refreshPorts, refreshProvider,
+  refreshFallbackSettings, refreshIfacesSettings, refreshMetricsSettings, refreshModeSetting, refreshPorts, refreshProvider,
   refreshUdpGamesSettings, refreshWgBlobSettings, refreshWgStateSettings,
   refreshWssizeRampSettings,
 } from '../stores/settings'
-import type { ClientScopeMapping, Recommendations, WssizeRampSettings } from '../api/types'
+import type { ClientScopeMapping, MetricsMode, Recommendations, WssizeRampSettings } from '../api/types'
 import { backups } from '../stores/backups'
+import { effectiveMetricsMode, saveMetricsSettings } from '../stores/metrics'
 import { fetchAndApplyState } from '../stores/state'
-import { refreshAll, scopes, status } from '../stores/status'
+import { authRequired, refreshAll, scopes, status } from '../stores/status'
 import { announceRestart, restartSuffix, showToast } from '../stores/toast'
 import { applyUpdate, refreshUpdateCheck, updateCheckError, updateCheckResult, updateCheckState, updateMode } from '../stores/updates'
 import Icon from '../components/ui/Icon.vue'
@@ -30,6 +31,7 @@ const router = useRouter()
 const sections = [
   { id: 'sec-updates', label: 'Обновления', group: 'Система' },
   { id: 'sec-provider', label: 'Провайдер', group: 'Система' },
+  { id: 'sec-metrics', label: 'Мониторинг', group: 'Система' },
   { id: 'sec-telemetry', label: 'Телеметрия', group: 'Система' },
   { id: 'sec-backups', label: 'Бэкапы', group: 'Система' },
   { id: 'sec-modes', label: 'Режимы', group: 'Обход' },
@@ -577,7 +579,7 @@ async function restoreBackup(name: string) {
 }
 
 const panelAliases: Record<string, string> = {
-  updates: 'sec-updates', provider: 'sec-provider', backups: 'sec-backups',
+  updates: 'sec-updates', provider: 'sec-provider', metrics: 'sec-metrics', monitoring: 'sec-metrics', backups: 'sec-backups',
   modes: 'sec-modes', 'auto-mode': 'sec-modes', fallback: 'sec-modes', hostlist: 'sec-modes',
   'udp-games': 'sec-modes', 'dns-desync': 'sec-modes', 'rst-guard': 'sec-modes',
   reasm: 'sec-modes',
@@ -589,6 +591,40 @@ const panelAliases: Record<string, string> = {
   ports: 'sec-ports', scopes: 'sec-scopes', 'client-scope': 'sec-scopes',
   zapret: 'sec-zapret', 'zapret-version': 'sec-zapret', config: 'sec-config', errors: 'sec-errors',
 }
+
+const metricsModeLabels: Record<string, string> = {
+  off: 'Выкл',
+  basic: 'Базовый',
+  full: 'Полный',
+}
+const metricsSaving = ref(false)
+const metricsDefaultLabel = computed(() => metricsModeLabels[metricsSettings.value?.default_mode || 'basic'] || 'Базовый')
+const metricsEffectiveLabel = computed(() => metricsModeLabels[effectiveMetricsMode.value] || 'Выкл')
+const metricsSelectedMode = computed<MetricsMode>(() => metricsSettings.value?.mode ?? '')
+const metricsSelectedInterval = computed<number>(() => {
+  const s = metricsSettings.value
+  if (!s) return 0
+  return s.interval_sec === s.default_interval_sec ? 0 : s.interval_sec
+})
+
+async function updateMetrics(patch: { mode?: MetricsMode; interval_sec?: number; bg_history?: boolean }) {
+  if (metricsSaving.value) return
+  metricsSaving.value = true
+  try {
+    await saveMetricsSettings(patch)
+    showToast('Настройки мониторинга сохранены')
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  } finally {
+    metricsSaving.value = false
+  }
+}
+
+onMounted(() => {
+  if (!metricsSettings.value) {
+    void refreshMetricsSettings().catch(() => {})
+  }
+})
 
 function panelIdFromRoute(): string {
   const raw = String(route.params.panel || (route.hash || '').replace(/^#/, '') || '')
@@ -776,6 +812,93 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </template>
+          </div>
+        </section>
+
+        <section id="sec-metrics" class="panel" :class="{ 'is-target': targetSectionId === 'sec-metrics' }">
+          <div class="panel-h">
+            <h2>Мониторинг (локальный)</h2>
+            <span class="chip" :class="effectiveMetricsMode === 'off' ? '' : 'on'">{{ metricsEffectiveLabel }}</span>
+          </div>
+          <p class="panel-d">
+            Сбор нагрузки CPU/RAM, трафика интерфейсов, NFQUEUE и (в режиме «Полный») ленты доменов Lua в ОЗУ (/tmp) на время активной вкладки WebUI.
+            Без записи на флеш-память и без перезапуска zapret2.
+          </p>
+          <div class="seg-group" role="group" aria-label="Режим мониторинга">
+            <button
+              type="button"
+              :disabled="busyActive || metricsSaving"
+              :class="{ active: metricsSelectedMode === '' }"
+              @click="updateMetrics({ mode: '' })"
+            >
+              Авто ({{ metricsDefaultLabel }})
+            </button>
+            <button
+              type="button"
+              :disabled="busyActive || metricsSaving"
+              :class="{ active: metricsSelectedMode === 'off' }"
+              @click="updateMetrics({ mode: 'off' })"
+            >
+              Выкл
+            </button>
+            <button
+              type="button"
+              :disabled="busyActive || metricsSaving"
+              :class="{ active: metricsSelectedMode === 'basic' }"
+              @click="updateMetrics({ mode: 'basic' })"
+            >
+              Базовый
+            </button>
+            <button
+              type="button"
+              :disabled="busyActive || metricsSaving"
+              :class="{ active: metricsSelectedMode === 'full' }"
+              @click="updateMetrics({ mode: 'full' })"
+            >
+              Полный
+            </button>
+          </div>
+
+          <div class="grid-2 section-actions">
+            <label class="field">
+              <span>Интервал обновления</span>
+              <select
+                :value="metricsSelectedInterval"
+                :disabled="busyActive || metricsSaving"
+                @change="updateMetrics({ interval_sec: Number(($event.target as HTMLSelectElement).value) })"
+              >
+                <option :value="0">Авто ({{ metricsSettings?.default_interval_sec ?? 2 }} с)</option>
+                <option :value="1">1 сек</option>
+                <option :value="2">2 сек</option>
+                <option :value="5">5 сек</option>
+                <option :value="10">10 сек</option>
+              </select>
+            </label>
+            <label class="toggle-row">
+              <span>Фоновая история графиков в ОЗУ</span>
+              <input
+                type="checkbox"
+                :checked="!!metricsSettings?.bg_history"
+                :disabled="busyActive || metricsSaving"
+                @change="updateMetrics({ bg_history: ($event.target as HTMLInputElement).checked })"
+              >
+            </label>
+          </div>
+          <p class="panel-d sub-note">
+            Кольцевой буфер 60 точек в памяти процесса zator. По умолчанию выключено; при открытой вкладке графики собираются автоматически.
+          </p>
+
+          <div class="error-meta section-actions">
+            <span class="chip" :class="metricsSettings?.lua_ready ? 'is-ok' : 'is-warn'">
+              Lua metrics-tap: {{ metricsSettings?.lua_ready ? 'загружен' : 'требуется рестарт zapret2' }}
+            </span>
+          </div>
+
+          <div v-if="!authRequired && effectiveMetricsMode === 'full'" class="notice-banner is-warn">
+            <div>
+              <strong>Внимание к приватности</strong>
+              <p>Авторизация WebUI отключена — список последних доменов в режиме «Полный» доступен любому пользователю в локальной сети.</p>
+            </div>
           </div>
         </section>
 

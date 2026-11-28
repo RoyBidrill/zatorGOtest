@@ -21,16 +21,25 @@ const (
 	ZapretSourceOfficial = "official"
 	// ZapretSourceFork — форк zapret2.
 	ZapretSourceFork = "fork"
+
+	// MetricsModeAuto — адаптивный выбор режима метрик по железу.
+	MetricsModeAuto  = ""
+	MetricsModeOff   = "off"
+	MetricsModeBasic = "basic"
+	MetricsModeFull  = "full"
 )
 
 // Config — содержимое zator.json.
 type Config struct {
-	Port         int    `json:"port"`
-	AuthEnabled  bool   `json:"auth_enabled"`
-	PasswordHash string `json:"password_hash,omitempty"` // bcrypt; plaintext не храним
-	SessionToken string `json:"session_token,omitempty"` // cookie / Bearer после логина
-	Mirror       string `json:"mirror"`
-	ZapretSource string `json:"zapret_source"`
+	Port               int    `json:"port"`
+	AuthEnabled        bool   `json:"auth_enabled"`
+	PasswordHash       string `json:"password_hash,omitempty"` // bcrypt; plaintext не храним
+	SessionToken       string `json:"session_token,omitempty"` // cookie / Bearer после логина
+	Mirror             string `json:"mirror"`
+	ZapretSource       string `json:"zapret_source"`
+	MetricsMode        string `json:"metrics_mode,omitempty"`
+	MetricsIntervalSec int    `json:"metrics_interval_sec,omitempty"`
+	MetricsBgHistory   bool   `json:"metrics_bg_history,omitempty"`
 }
 
 // DefaultConfig возвращает конфигурацию по умолчанию.
@@ -56,6 +65,16 @@ func (c *Config) Validate() error {
 	case ZapretSourceOfficial, ZapretSourceFork:
 	default:
 		return fmt.Errorf("app: неизвестный источник zapret %q (official|fork)", c.ZapretSource)
+	}
+	switch c.MetricsMode {
+	case MetricsModeAuto, MetricsModeOff, MetricsModeBasic, MetricsModeFull:
+	default:
+		return fmt.Errorf("app: неизвестный режим метрик %q (off|basic|full)", c.MetricsMode)
+	}
+	switch c.MetricsIntervalSec {
+	case 0, 2, 3, 5, 10:
+	default:
+		return fmt.Errorf("app: некорректный интервал метрик %d (допустимо 2, 3, 5, 10)", c.MetricsIntervalSec)
 	}
 	return nil
 }
@@ -105,12 +124,15 @@ func (a *App) Load() error {
 		return fmt.Errorf("app: чтение %s: %w", a.ConfigPath, err)
 	}
 	var raw struct {
-		Port         int    `json:"port"`
-		AuthEnabled  *bool  `json:"auth_enabled"`
-		PasswordHash string `json:"password_hash"`
-		SessionToken string `json:"session_token"`
-		Mirror       string `json:"mirror"`
-		ZapretSource string `json:"zapret_source"`
+		Port               int    `json:"port"`
+		AuthEnabled        *bool  `json:"auth_enabled"`
+		PasswordHash       string `json:"password_hash"`
+		SessionToken       string `json:"session_token"`
+		Mirror             string `json:"mirror"`
+		ZapretSource       string `json:"zapret_source"`
+		MetricsMode        string `json:"metrics_mode"`
+		MetricsIntervalSec int    `json:"metrics_interval_sec"`
+		MetricsBgHistory   bool   `json:"metrics_bg_history"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("app: разбор %s: %w", a.ConfigPath, err)
@@ -121,6 +143,9 @@ func (a *App) Load() error {
 	cfg.SessionToken = raw.SessionToken
 	cfg.Mirror = raw.Mirror
 	cfg.ZapretSource = raw.ZapretSource
+	cfg.MetricsMode = raw.MetricsMode
+	cfg.MetricsIntervalSec = raw.MetricsIntervalSec
+	cfg.MetricsBgHistory = raw.MetricsBgHistory
 	if raw.AuthEnabled != nil {
 		cfg.AuthEnabled = *raw.AuthEnabled
 	} else {

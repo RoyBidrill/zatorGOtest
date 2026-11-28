@@ -139,6 +139,8 @@ func (s *Server) settingGet(ctx context.Context, cfg *config.Config, name string
 		return s.h3Env().Detect(s.paths), nil
 	case "zapret_releases":
 		return s.zapretReleasesGet(ctx, false), nil
+	case "metrics", "monitoring":
+		return s.metricsSettingsPayload(cfg), nil
 	case "", "tls_blob":
 		return s.tlsBlobGet(cfg)
 	default:

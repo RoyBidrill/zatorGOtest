@@ -87,6 +87,21 @@ function rst_guard(ctx, desync)
     end
 
     if #reasons > 0 then
+        if z2r_metrics_poll and z2r_metrics_poll() then
+            if z2r_metrics_inc then
+                z2r_metrics_inc("rst_drop")
+                for _, r in ipairs(reasons) do
+                    local rk = tostring(r):match("^([%w_%-]+)")
+                    if rk and rk ~= "" then
+                        z2r_metrics_inc("rst_" .. rk)
+                    end
+                end
+            end
+            local rhost = desync and desync.track and desync.track.hostname
+            if rhost and z2r_metrics_domain then
+                z2r_metrics_domain(desync, rhost, 0, nil, 0, nil, "rst_drop")
+            end
+        end
         DLOG("rst_guard: dropping RST count=" .. st.rst_count .. " ttl=" .. tostring(ttl) .. " reasons=" .. table.concat(reasons, ","))
         return VERDICT_DROP
     end

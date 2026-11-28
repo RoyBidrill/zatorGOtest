@@ -463,7 +463,7 @@ onUnmounted(() => {
       <span><strong>Ошибка выполнения:</strong> {{ data.error }}</span>
     </div>
 
-    <section class="panel" aria-labelledby="bc-params-title">
+    <section v-if="!running" class="panel" aria-labelledby="bc-params-title">
       <div class="panel-h">
         <div>
           <h2 id="bc-params-title">Параметры диагностики</h2>
@@ -589,17 +589,6 @@ onUnmounted(() => {
         >
           <Icon name="play" class="icon-sm" />
           <span>Запустить Blockcheck2</span>
-        </button>
-        <button
-          v-if="running"
-          type="button"
-          class="danger"
-          :disabled="busyActive || data?.state === 'restoring_zapret'"
-          :class="{ 'is-busy': busyButton === 'bc-cancel' }"
-          @click="cancelBlockcheck"
-        >
-          <Icon name="stop" class="icon-sm" />
-          <span>{{ data?.state === 'restoring_zapret' ? 'Восстановление...' : 'Отменить' }}</span>
         </button>
       </div>
     </section>

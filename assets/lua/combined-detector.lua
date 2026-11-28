@@ -537,6 +537,7 @@ local function check_connection_stall(desync, crec)
             if out_since >= stall_out_threshold then
                 if stall_baseline_should_refire(crec, "last_stall_out", out_with_payload, stall_out_threshold) then
                     crec.stall_failure = true
+                    if z2r_metrics_inc then z2r_metrics_inc("stall") end
                     DLOG("combined_failure_detector: CONNECTION STALL out=" .. out_with_payload ..
                          " in=" .. tcp_in_count .. " (since_progress out=" .. out_since .. ", failure)")
                     return true
@@ -603,6 +604,7 @@ local function check_tcp_response_content_failure(payload, crec)
         if is_alert then
             crec.tls_alert_checked = true
             crec.tls_handshake_failure = true
+            if z2r_metrics_inc then z2r_metrics_inc("tls_alert") end
             local level_str = alert_level == 2 and "FATAL" or (alert_level == 1 and "WARNING" or "UNKNOWN")
             DLOG("combined_failure_detector: TLS ALERT " .. level_str .. " desc=" .. tostring(alert_desc) .. " (failure)")
             return true
@@ -624,6 +626,7 @@ local function check_tcp_response_content_failure(payload, crec)
         local is_h2_failure, h2_kind, h2_err = check_http2_frame_failure(payload)
         if is_h2_failure then
             crec.http2_checked = true
+            if z2r_metrics_inc then z2r_metrics_inc("h2_err") end
             DLOG("combined_failure_detector: HTTP/2 " .. h2_kind .. " error=" .. tostring(h2_err) .. " (failure)")
             return true
         end
@@ -655,6 +658,7 @@ local function check_tcp_response_content_failure(payload, crec)
         local is_stub, marker = check_dpi_stub(payload)
         if is_stub then
             crec.dpi_stub_found = true
+            if z2r_metrics_inc then z2r_metrics_inc("dpi_stub") end
             DLOG("combined_failure_detector: DPI STUB detected (marker: " .. marker .. ")")
             return true
         end
@@ -665,6 +669,7 @@ local function check_tcp_response_content_failure(payload, crec)
         local is_block, marker = check_block_page(payload)
         if is_block then
             crec.block_page_found = true
+            if z2r_metrics_inc then z2r_metrics_inc("block_page") end
             DLOG("combined_failure_detector: BLOCK PAGE detected (marker: " .. marker .. ")")
             return true
         end
@@ -1496,11 +1501,19 @@ function circular_quality(ctx, desync)
         DLOG("circular_quality: substring routed to profile=" .. desync.arg.key .. " host=" .. tostring(hostname))
     end
     if hostlist_has_host(desync.arg and desync.arg.exclude_hostlist, hostname) then
+        if z2r_metrics_domain then
+            local pnum = tonumber(tostring(desync.arg and desync.arg.key or ""):match("(%d+)")) or 0
+            z2r_metrics_domain(desync, hostname, pnum, desync.l7proto, 0, "excluded", "ok")
+        end
         DLOG("circular_quality: excluded by hostlist host=" .. tostring(hostname))
         return VERDICT_PASS
     end
     local exclude_substrings = desync.arg and desync.arg.exclude_substrings
     if exclude_substrings and substring_hostlist_matches_desync(desync, exclude_substrings, hostname) then
+        if z2r_metrics_domain then
+            local pnum = tonumber(tostring(desync.arg and desync.arg.key or ""):match("(%d+)")) or 0
+            z2r_metrics_domain(desync, hostname, pnum, desync.l7proto, 0, "excluded", "ok")
+        end
         DLOG("circular_quality: excluded by substring host=" .. tostring(hostname))
         return VERDICT_PASS
     end
@@ -1851,8 +1864,13 @@ function circular_quality(ctx, desync)
 
     DLOG("circular_quality: current strategy " .. hrec.nstrategy ..
          " profile=" .. (desync.arg.key or "default") .. " host=" .. (hostkey or "?"))
+    if z2r_metrics_domain then
+        local pnum = tonumber(tostring(desync.arg and desync.arg.key or ""):match("(%d+)")) or 0
+        z2r_metrics_domain(desync, hostkey, pnum, desync.l7proto, hrec.nstrategy, "desync", "ok")
+    end
     -- Log strategy switches to RAM file (last 3 entries)
     if hrec._last_strategy and hrec._last_strategy ~= hrec.nstrategy then
+        if z2r_metrics_inc then z2r_metrics_inc("auto_rotations") end
         log_strategy_switch(desync, hrec._last_strategy, hrec.nstrategy)
     end
     hrec._last_strategy = hrec.nstrategy

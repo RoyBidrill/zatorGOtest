@@ -2,7 +2,7 @@ import { api, downloadBlob, formBody } from './client'
 import type {
   ApplyResult, BackupsPayload, BlockcheckInstallResult, BlockcheckStartPayload, BlockcheckStatus, CheckPayload,
   ClientScopeMappingsPayload, DomainsImportResult, DomainsListPayload,
-  FallbackSettings, IfacesSettings, LockResult, ModeSettingData, PortInfo, PortsSettings, ProfileInfo, ProviderSettings,
+  FallbackSettings, IfacesSettings, LockResult, MetricsSettings, MetricsSnapshot, ModeSettingData, PortInfo, PortsSettings, ProfileInfo, ProviderSettings,
   ScopesPayload, StatePayload, StatusPayload, TlsBlobSettings, UdpGamesSettings, UpdateCheckResult,
   WgBlobSettings, WgStateSettings, Recommendations, SupersweepPayload, TelemetrySettings, WssizeRampSettings,
 } from './types'
@@ -12,6 +12,17 @@ export const fetchStatus = (scope: string) =>
 
 export const fetchState = (scope: string) =>
   api<StatePayload>(`/api/state?scope=${encodeURIComponent(scope)}`)
+
+export const fetchMetrics = (opts: { iface?: string; lease?: boolean; signal?: AbortSignal } = {}) => {
+  const q = new URLSearchParams()
+  if (opts.iface) q.set('iface', opts.iface)
+  if (opts.lease === false) q.set('lease', '0')
+  const qs = q.toString()
+  return api<MetricsSnapshot>(qs ? `/api/metrics?${qs}` : '/api/metrics', {
+    signal: opts.signal,
+    timeoutMs: 15_000,
+  })
+}
 
 export const fetchRecommendations = (signal?: AbortSignal) =>
   api<Recommendations>('/api/settings?setting=recommendations', { signal })
@@ -97,6 +108,7 @@ export const fetchSetting = {
   ports: () => api<PortsSettings>('/api/settings?setting=ports'),
   provider: () => api<ProviderSettings>('/api/settings?setting=provider'),
   telemetry: () => api<TelemetrySettings>('/api/settings?setting=telemetry'),
+  metrics: () => api<MetricsSettings>('/api/settings?setting=metrics'),
   update_check: () => api<UpdateCheckResult>('/api/settings?setting=update_check'),
   wssize_ramp: () => api<WssizeRampSettings>('/api/settings?setting=wssize_ramp'),
   ifaces: () => api<IfacesSettings>('/api/settings?setting=ifaces'),
@@ -202,6 +214,13 @@ export const applySetting = {
       formBody('action' in opts
         ? { setting: 'ifaces', action: opts.action }
         : { setting: 'ifaces', action: 'set', lan: opts.lan, wan: opts.wan })),
+  metrics: (opts: { mode?: string; interval_sec?: number; bg_history?: boolean }) => {
+    const body: Record<string, string> = { setting: 'metrics' }
+    if (opts.mode !== undefined) body.mode = opts.mode
+    if (opts.interval_sec !== undefined) body.interval_sec = String(opts.interval_sec)
+    if (opts.bg_history !== undefined) body.bg_history = opts.bg_history ? '1' : '0'
+    return api<ApplyResult & MetricsSettings & { settings?: MetricsSettings }>('/api/settings', formBody(body))
+  },
 }
 
 export const fetchDomainsList = (list: string, scope = 'default') =>

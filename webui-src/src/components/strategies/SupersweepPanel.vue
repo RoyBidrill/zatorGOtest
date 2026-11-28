@@ -281,7 +281,7 @@ defineExpose({ refresh })
 </script>
 
 <template>
-  <div id="supersweep-panel" class="sweep-stack" aria-labelledby="supersweep-title">
+  <div id="supersweep-panel" class="sweep-stack" aria-label="Подбор стратегий">
     <div v-if="active" class="notice-banner is-info" role="status">
       <span>
         Идёт подбор: <strong>{{ stateLabel }}</strong>
@@ -311,7 +311,7 @@ defineExpose({ refresh })
       <span><strong>Прогон остановлен:</strong> {{ data.error }}</span>
     </div>
 
-    <section class="panel">
+    <section v-if="!active" class="panel" aria-labelledby="supersweep-title">
       <div class="panel-h">
         <div>
           <h2 id="supersweep-title">Параметры запуска</h2>

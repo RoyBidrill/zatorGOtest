@@ -99,6 +99,7 @@ function dnsclone(ctx, desync)
 
         local id = z2r_dns_get_id(dis.payload)
         if z2r_dns_pending_take(st, id, z2r_now_ms(), pending_ttl) then
+            if z2r_metrics_inc then z2r_metrics_inc("dns_spoof") end
             DLOG("dnsclone: dropping spoofed response id=" .. id)
             return VERDICT_DROP
         end

@@ -55,6 +55,8 @@ func init() {
 		"strategy_register": (*Server).postStrategyRegister,
 		"h3_curl":           (*Server).postH3Curl,
 		"zapret_version":    (*Server).postZapretVersion,
+		"metrics":           (*Server).postMetrics,
+		"monitoring":        (*Server).postMetrics,
 	}
 	for _, t := range toggles {
 		t := t

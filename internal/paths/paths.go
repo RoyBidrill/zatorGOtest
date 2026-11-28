@@ -136,6 +136,14 @@ func (p Paths) GooglevideoSNILog() string {
 	return filepath.Join(p.GooglevideoStateDir(), "sni-hosts.log")
 }
 
+// MetricsTmpDir — tmpfs-каталог для временного состояния мониторинга (Z2R_METRICS_TMPDIR).
+func (p Paths) MetricsTmpDir() string {
+	if v := strings.TrimSpace(os.Getenv("Z2R_METRICS_TMPDIR")); v != "" {
+		return filepath.Clean(v)
+	}
+	return "/tmp/z2r-metrics"
+}
+
 // CustomBlobDir — каталог пользовательских фейк-блобов (files/fake/custom_blob).
 func (p Paths) CustomBlobDir() string {
 	return filepath.Join(p.FakeDir, "custom_blob")

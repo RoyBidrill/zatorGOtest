@@ -31,6 +31,9 @@ export type IconName =
   | 'sliders'
   | 'info'
   | 'warning'
+  | 'activity'
+  | 'pause'
+  | 'search'
 
 defineProps<{ name: IconName }>()
 </script>
@@ -208,6 +211,20 @@ defineProps<{ name: IconName }>()
       <path d="M12 3.5 2.8 19.5h18.4z" />
       <path d="M12 10v4" />
       <circle cx="12" cy="17" r="0.6" fill="currentColor" stroke="none" />
+    </template>
+
+    <template v-else-if="name === 'activity'">
+      <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+    </template>
+
+    <template v-else-if="name === 'pause'">
+      <rect x="6" y="4" width="4" height="16" rx="1" />
+      <rect x="14" y="4" width="4" height="16" rx="1" />
+    </template>
+
+    <template v-else-if="name === 'search'">
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
     </template>
 
     <template v-else>

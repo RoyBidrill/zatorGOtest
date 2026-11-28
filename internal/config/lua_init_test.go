@@ -58,3 +58,26 @@ func TestEnsureLuaInitReplacesStaleRootAndDeduplicates(t *testing.T) {
 		t.Fatalf("repeat should be no-op: changed=%t err=%v", changed, err)
 	}
 }
+
+func TestEnsureLuaInitMetricsTap(t *testing.T) {
+	c := Parse(`NFQWS2_OPT="
+--lua-init=@/opt/zator/lua/locked.lua
+--new
+"
+`)
+	changed, err := c.EnsureLuaInit("/opt/zator/lua/metrics-tap.lua")
+	if err != nil || !changed {
+		t.Fatalf("EnsureLuaInit metrics-tap.lua: changed=%t err=%v", changed, err)
+	}
+	opt, _ := c.NFQWS2Opt()
+	want := "--lua-init=@/opt/zator/lua/metrics-tap.lua"
+	if strings.Count(opt, want) != 1 {
+		t.Fatalf("expected single %q in %s", want, opt)
+	}
+	if strings.Index(opt, want) > strings.Index(opt, "--new") {
+		t.Fatalf("metrics-tap.lua should be placed before --new: %s", opt)
+	}
+	if changed, err := c.EnsureLuaInit("/opt/zator/lua/metrics-tap.lua"); err != nil || changed {
+		t.Fatalf("repeat should be no-op: changed=%t err=%v", changed, err)
+	}
+}

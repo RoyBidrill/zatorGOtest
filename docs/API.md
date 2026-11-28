@@ -7,7 +7,8 @@
 | Метод | Путь | Назначение |
 | --- | --- | --- |
 | GET | `/api/status` | статус / профили / локи (`service_warnings`, `nfqws2_errors`, `post_update_verify`) |
-| GET | `/api/state` | агрегат для UI |
+| GET | `/api/state` | агрегат для UI (включая настройки `metrics`) |
+| GET | `/api/metrics` | локальный мониторинг системы, интерфейсов, NFQUEUE, `conntrack`, `/tmp` и DPI/доменов Lua (`?iface=<name>`, `?lease=0\|1`) |
 | POST | `/api/set-lock` | фиксация стратегии |
 | POST | `/api/clear-lock` | сброс лока |
 | POST | `/api/service` | start/stop/restart zapret2 |
@@ -18,7 +19,7 @@
 | GET/POST | `/api/backups` | бэкапы (вкл. `custom_blobs`, `custom_strategies`, `blob_files`, `sni_pool*`, `sni_user.txt`, `WSSIZE_RAMP`) |
 | GET | `/api/scopes` | strategy lock scopes and client scope settings |
 | GET/POST | `/api/client-scopes` | list IP→mark mappings; POST `action=add|remove`, `ip`, and for add `scope=mark:N`; mapping changes restart zapret2 unless `restart=0` |
-| GET/POST | `/api/settings` | настройки (`setting=…`: в т.ч. `tls_blob` с `quic_blobs` и `tls_blob_profile` для П5 `quic_*`/`discord_udp_*`, `h3_curl` `install\|update\|remove`, `nfqws2_errors` с `suppressed_conntrack`) |
+| GET/POST | `/api/settings` | настройки (`setting=…`: в т.ч. `metrics`/`monitoring` для режима `""\|off\|basic\|full`, `interval_sec`, `bg_history`; `tls_blob` с `quic_blobs` и `tls_blob_profile` для П5 `quic_*`/`discord_udp_*`, `h3_curl` `install\|update\|remove`, `nfqws2_errors` с `suppressed_conntrack`) |
 | POST | `/api/settings` (`setting=supersweep`) | full run/status/cancel; `quick_profile=1..5` (`address` для 1–4; 5 — live HTTP/3 QUIC), `include_quic=0\|1`, `quic_rounds=1..5`, `tls_pref=any\|12\|13\|both`, `use_wssize=0\|1`, `random_order=0\|1` |
 | GET/POST | `/api/blockcheck` | `blockcheck2`: GET — статус/прогресс/лог/`summary` (`standard_ready`, `bash_found`, `installing`, `source_url`; `?action=download` — скачать `blockcheck2_summary.txt`); POST `action=start\|cancel\|install` (`target`, `preset=z4r\|standard`, `http=0\|1`, `tls12=0\|1`, `tls13=0\|1`, `http3=0\|1`); 409 при активном `supersweep` |
 | POST | `/api/blob-upload` | загрузка TLS/WG blob (legacy/compat для настроек TLS/WG) |

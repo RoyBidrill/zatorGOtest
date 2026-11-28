@@ -10,6 +10,14 @@ export function isAutoModeGated(profile: ProfileInfo) {
     status.value?.auto_mode === 'включен'
 }
 
+export function isProfileDisabled(profile: ProfileInfo): boolean {
+  if (String(profile.current_lock || 'auto') === '0') return true
+  if (profile.is_fallback && !profile.fallback_enabled) return true
+  if (profile.is_udp_games && !profile.udp_games_enabled) return true
+  if (profile.is_dns_desync && !profile.dns_desync_enabled) return true
+  return false
+}
+
 export function isProfileGated(profile: ProfileInfo) {
   if (isAutoModeGated(profile)) return true
   if (profile.is_fallback && !profile.fallback_enabled) return true

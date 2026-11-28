@@ -401,6 +401,168 @@ export interface IfacesSettings {
   needs_autodetect?: boolean
 }
 
+export type MetricsMode = '' | 'off' | 'basic' | 'full'
+export type MetricsEffectiveMode = 'off' | 'basic' | 'full'
+
+export interface MetricsSettings {
+  mode: MetricsMode
+  effective_mode: MetricsEffectiveMode
+  default_mode: MetricsEffectiveMode
+  interval_sec: number
+  default_interval_sec: number
+  bg_history: boolean
+  lua_ready: boolean
+  restart_required: boolean
+  auth_required: boolean
+}
+
+export interface MetricsSystemStats {
+  available: boolean
+  cpu_pct: number
+  softirq_pct: number
+  num_cpu: number
+  load1: number
+  load5: number
+  load15: number
+  mem_total_b: number
+  mem_used_b: number
+  mem_avail_b: number
+  mem_pct: number
+  swap_total_b: number
+  swap_used_b: number
+}
+
+export interface MetricsProcessStat {
+  running: boolean
+  pid: number
+  cpu_pct: number
+  rss_b: number
+  uptime_sec: number
+  heap_b?: number
+  mem_limit_b?: number
+}
+
+export interface MetricsProcessesStats {
+  zator: MetricsProcessStat
+  nfqws2: MetricsProcessStat
+}
+
+export interface MetricsIfaceStat {
+  name: string
+  kind: 'wan' | 'lan' | 'vpn' | 'other' | string
+  up: boolean
+  rx_bps: number
+  tx_bps: number
+  rx_pps: number
+  tx_pps: number
+  rx_drops: number
+  tx_drops: number
+  rx_bytes: number
+  tx_bytes: number
+}
+
+export interface MetricsNetworkStats {
+  available: boolean
+  selected: string
+  wan: string
+  lan: string
+  interfaces: MetricsIfaceStat[]
+}
+
+export interface MetricsNFQueueStats {
+  available: boolean
+  qnum: number
+  packets: number
+  pps: number
+  queue_len: number
+  queue_dropped: number
+  user_dropped: number
+}
+
+export interface MetricsConntrackStats {
+  available: boolean
+  count: number
+  max: number
+  pct: number
+}
+
+export interface MetricsStorageStats {
+  available: boolean
+  tmp_free_b: number
+  tmp_total_b: number
+  flash_free_b: number
+  flash_total_b: number
+}
+
+export interface MetricsAnomaly {
+  code: 'nfq_drops' | 'conntrack_high' | 'wan_no_nfq' | 'tmp_low' | 'lua_not_loaded' | string
+  severity: 'warn' | 'danger' | 'info' | string
+  message: string
+}
+
+export interface MetricsHistoryPoint {
+  t: number
+  rx: number
+  tx: number
+  pps: number
+  cpu: number
+  softirq: number
+  mem: number
+}
+
+export interface MetricsDPIProfileStat {
+  profile: number
+  hits: number
+  desynced: number
+  excluded: number
+  last_strategy: number
+}
+
+export interface MetricsDPIDomainEvent {
+  ts: number
+  host: string
+  profile: number
+  proto: string
+  strategy: number
+  action: 'desync' | 'excluded' | 'disabled' | 'auto' | string
+  event: 'ok' | 'rst_drop' | 'stall' | 'tls_alert' | 'h2_err' | 'block_page' | 'dpi_stub' | string
+  count?: number
+}
+
+export interface MetricsAutoLockedStats {
+  learned: number
+  seed: number
+}
+
+export interface MetricsDPISnapshot {
+  available: boolean
+  lua_ready: boolean
+  stale: boolean
+  updated_at: number
+  last_sni: string
+  counters: Record<string, number>
+  profiles: MetricsDPIProfileStat[]
+  domains: MetricsDPIDomainEvent[]
+  auto_locked: MetricsAutoLockedStats
+}
+
+export interface MetricsSnapshot {
+  mode: MetricsMode
+  effective_mode: MetricsEffectiveMode
+  interval_sec: number
+  bg_history: boolean
+  ts: number
+  system: MetricsSystemStats
+  processes: MetricsProcessesStats
+  network: MetricsNetworkStats
+  nfqueue: MetricsNFQueueStats
+  conntrack: MetricsConntrackStats
+  storage: MetricsStorageStats
+  anomalies: MetricsAnomaly[]
+  history: MetricsHistoryPoint[]
+  dpi?: MetricsDPISnapshot
+}
+
 export interface TelemetrySettings {
   decided: boolean
   enabled: boolean
@@ -426,6 +588,7 @@ export interface StatePayload {
   ports: PortsSettings
   provider: ProviderSettings
   telemetry: TelemetrySettings
+  metrics?: MetricsSettings
   fwtype?: ValueSetting
   flowoffload?: ValueSetting
   ifaces?: IfacesSettings

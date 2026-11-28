@@ -56,6 +56,62 @@ func TestValidate(t *testing.T) {
 	if err := c.Validate(); err != nil || c.Port != DefaultPort || c.ZapretSource != ZapretSourceFork {
 		t.Errorf("значения по умолчанию: %+v, err=%v", c, err)
 	}
+	for _, badMode := range []string{"invalid", "verbose", "AUTO"} {
+		c = Config{MetricsMode: badMode}
+		if err := c.Validate(); err == nil {
+			t.Errorf("ожидалась ошибка metrics_mode=%q", badMode)
+		}
+	}
+	for _, badInterval := range []int{-1, 1, 4, 60} {
+		c = Config{MetricsIntervalSec: badInterval}
+		if err := c.Validate(); err == nil {
+			t.Errorf("ожидалась ошибка metrics_interval_sec=%d", badInterval)
+		}
+	}
+	for _, validMode := range []string{MetricsModeAuto, MetricsModeOff, MetricsModeBasic, MetricsModeFull} {
+		for _, validInterval := range []int{0, 2, 3, 5, 10} {
+			c = Config{MetricsMode: validMode, MetricsIntervalSec: validInterval, MetricsBgHistory: true}
+			if err := c.Validate(); err != nil {
+				t.Errorf("не ожидалась ошибка для mode=%q interval=%d: %v", validMode, validInterval, err)
+			}
+		}
+	}
+}
+
+func TestSaveLoadMetricsConfigRoundTripAndLegacy(t *testing.T) {
+	a := newTestApp(t)
+	a.Config = Config{
+		Port:               18001,
+		ZapretSource:       ZapretSourceFork,
+		MetricsMode:        MetricsModeFull,
+		MetricsIntervalSec: 5,
+		MetricsBgHistory:   true,
+	}
+	if err := a.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b := NewWith(a.Paths, a.Platform)
+	if err := b.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if b.Config != a.Config {
+		t.Fatalf("got %+v, want %+v", b.Config, a.Config)
+	}
+
+	// Legacy zator.json without metrics fields must load cleanly with zero-value auto defaults.
+	legacyApp := newTestApp(t)
+	if err := os.MkdirAll(filepath.Dir(legacyApp.ConfigPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyApp.ConfigPath, []byte(`{"port":17682,"auth_enabled":false,"zapret_source":"fork"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyApp.Load(); err != nil {
+		t.Fatalf("legacy load failed: %v", err)
+	}
+	if legacyApp.Config.MetricsMode != MetricsModeAuto || legacyApp.Config.MetricsIntervalSec != 0 || legacyApp.Config.MetricsBgHistory {
+		t.Fatalf("unexpected legacy metrics defaults: %+v", legacyApp.Config)
+	}
 }
 
 func TestLoadInvalidJSON(t *testing.T) {

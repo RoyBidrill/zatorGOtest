@@ -45,6 +45,7 @@ function silent_drop_detector(desync, crec, arg)
             if stall_baseline_should_refire(crec, "last_fail_out", out_count, tcp_out) then
                 -- Reset failure flag to allow multiple rotations in same connection
                 crec.failure = nil
+                if z2r_metrics_inc then z2r_metrics_inc("stall") end
                 DLOG("silent_drop_detector: FAILURE out="..out_count.." in="..in_count..
                      " (since_progress out="..out_since..")")
                 return true

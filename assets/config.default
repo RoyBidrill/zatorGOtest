@@ -102,6 +102,7 @@ NFQWS2_UDP_PKT_IN=3
 NFQWS2_OPT="
 
 --lua-init=@/opt/zator/lua/client-scope-config.lua
+--lua-init=@/opt/zator/lua/metrics-tap.lua
 --lua-init=@/opt/zator/lua/locked.lua
 --lua-init=@/opt/zator/lua/sni-pool.lua
 --lua-init=@/opt/zator/lua/rst-guard.lua

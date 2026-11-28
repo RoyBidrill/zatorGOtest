@@ -350,6 +350,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, p params) {
 		"ports":         section("ports"),
 		"provider":      section("provider"),
 		"telemetry":     section("telemetry"),
+		"metrics":       section("metrics"),
 		"fwtype":        section("fwtype"),
 		"flowoffload":   section("flowoffload"),
 		"ifaces":        section("ifaces"),

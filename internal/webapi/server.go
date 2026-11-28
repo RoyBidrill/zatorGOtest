@@ -39,6 +39,7 @@ import (
 	"github.com/AloofLibra/zator/internal/app"
 	"github.com/AloofLibra/zator/internal/blockcheck"
 	"github.com/AloofLibra/zator/internal/config"
+	"github.com/AloofLibra/zator/internal/metrics"
 	"github.com/AloofLibra/zator/internal/netcheck"
 	"github.com/AloofLibra/zator/internal/orchestra"
 	"github.com/AloofLibra/zator/internal/paths"
@@ -146,6 +147,9 @@ type Server struct {
 	zapretRelCache *zapretReleasesCache
 	zapretHTTP     *http.Client
 	zapretInstall  func(ctx context.Context, opts zapret.Options) (*zapret.Result, error)
+
+	appCfgMu sync.RWMutex // сериализует изменения zator.json (session/metrics)
+	metrics  *metrics.Manager
 }
 
 // New создаёт сервер.
@@ -194,6 +198,16 @@ func New(opts Options) (*Server, error) {
 	}
 	s.store = orchestra.NewStore(s.paths.StateOrchestraDir())
 	s.store.MaxStrategy = s.maxStrategy
+	cfgInit, _ := s.readConfig()
+	s.metrics = metrics.NewManager(metrics.Config{
+		Paths:        s.paths,
+		Platform:     s.app.Platform,
+		Mode:         s.app.Config.MetricsMode,
+		IntervalSec:  s.app.Config.MetricsIntervalSec,
+		BgHistory:    s.app.Config.MetricsBgHistory,
+		AuthRequired: s.app.Config.AuthRequired,
+		QNum:         s.metricsQNum(cfgInit),
+	})
 	return s, nil
 }
 
@@ -226,6 +240,7 @@ var endpoints = map[string]endpoint{
 	"custom":        (*Server).handleCustom,
 	"blobs":         (*Server).handleBlobs,
 	"blockcheck":    (*Server).handleBlockcheck,
+	"metrics":       (*Server).handleMetrics,
 	"login":         (*Server).handleLogin,
 	"logout":        (*Server).handleLogout,
 }
@@ -514,6 +529,9 @@ func (s *Server) maybeRestart(ctx context.Context, p params) bool {
 func (s *Server) Close() {
 	if s == nil {
 		return
+	}
+	if s.metrics != nil {
+		s.metrics.Close()
 	}
 	s.sweepMu.Lock()
 	sw := s.sweeper

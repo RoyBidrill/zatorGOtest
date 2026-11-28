@@ -114,6 +114,10 @@ func (a *App) ApplyZapretRuntime() (fwHook string, err error) {
 	if ok, e := cfg.EnsureLuaInit(sniLua); e == nil && ok {
 		dirty = true
 	}
+	metricsLua := filepath.ToSlash(filepath.Join(a.Paths.LuaDir, "metrics-tap.lua"))
+	if ok, e := cfg.EnsureLuaInit(metricsLua); e == nil && ok {
+		dirty = true
+	}
 	if ok, e := cfg.EnsureSlotBlob("z2r_prof_5", "quic_initial_www_google_com.bin"); e == nil && ok {
 		dirty = true
 	}
