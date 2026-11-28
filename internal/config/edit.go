@@ -284,26 +284,51 @@ func (c *Config) SetAutoMode(on bool) error {
 	return nil
 }
 
-// SetRSTGuard включает/выключает RST-guard: строки с
-// `--lua-desync=rst_guard_locked:key=` комментируются (`#`) либо возвращаются.
+// SetRSTGuard включает/выключает RST-guard: при выключении активные строки с
+// `--lua-desync=rst_guard_locked:key=` заменяются на `circular_locked:key=` с
+// маркером `#Z2R_RST_GUARD_OFF` над строкой (чтобы профиль продолжал десинк);
+// при включении — восстанавливаются обратно (также поддерживаются старые
+// закомментированные `#...rst_guard_locked:key=` строки).
 func (c *Config) SetRSTGuard(on bool) error {
 	changed := 0
-	for i, ln := range c.lines {
-		if !strings.Contains(ln, rstGuardMarkerText) {
-			continue
+	var out []string
+	if !on {
+		out = make([]string, 0, len(c.lines))
+		for _, ln := range c.lines {
+			if !strings.HasPrefix(strings.TrimSpace(ln), "#") && strings.Contains(ln, rstGuardMarkerText) {
+				if len(out) == 0 || strings.TrimSpace(out[len(out)-1]) != rstGuardOffMarker {
+					out = append(out, rstGuardOffMarker)
+				}
+				out = append(out, strings.ReplaceAll(ln, rstGuardMarkerText, rstGuardCircularText))
+				changed++
+				continue
+			}
+			out = append(out, ln)
 		}
-		t := strings.TrimLeft(ln, " \t")
-		commented := strings.HasPrefix(t, "#")
-		switch {
-		case on && commented:
-			c.lines[i] = strings.TrimLeft(strings.TrimPrefix(t, "#"), " \t")
-			changed++
-		case !on && !commented:
-			c.lines[i] = "#" + t
-			changed++
+	} else {
+		out = make([]string, 0, len(c.lines))
+		for i := 0; i < len(c.lines); i++ {
+			ln := c.lines[i]
+			if strings.TrimSpace(ln) == rstGuardOffMarker && i+1 < len(c.lines) {
+				next := c.lines[i+1]
+				if !strings.HasPrefix(strings.TrimSpace(next), "#") && strings.Contains(next, rstGuardCircularText) {
+					out = append(out, strings.ReplaceAll(next, rstGuardCircularText, rstGuardMarkerText))
+					i++
+					changed++
+					continue
+				}
+			}
+			t := strings.TrimLeft(ln, " \t")
+			if strings.HasPrefix(t, "#") && strings.Contains(t, rstGuardMarkerText) {
+				out = append(out, strings.TrimLeft(strings.TrimPrefix(t, "#"), " \t"))
+				changed++
+				continue
+			}
+			out = append(out, ln)
 		}
 	}
 	if changed > 0 {
+		c.lines = out
 		c.reindex()
 		return nil
 	}

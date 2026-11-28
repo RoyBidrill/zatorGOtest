@@ -61,7 +61,7 @@ func TestEnsureWssizeRampProfileForLegacyConfig(t *testing.T) {
 	for _, want := range []string{
 		"${Z2R_WSSIZE_RAMP_SKIP} --filter-l3=ipv4 --filter-tcp=443 --filter-mark=${Z2R_WSSIZE_MARK}/${Z2R_WSSIZE_MARK}",
 		"--lua-desync=wssize_ramp${Z2R_WSSIZE_RAMP_ARGS}",
-		"exclude_substrings=/opt/zator/lists/netrogat_substrings.txt",
+		"--in-range=-s32768 --lua-desync=rst_guard_locked:key=2:allow_nohost=1:exclude_substrings=/opt/zator/lists/netrogat_substrings.txt:payload=tls_client_hello",
 		"--import=z2r_tcp_tls_common\n--new\n#Z2R_AUTO_STANDARD_3_BEGIN",
 	} {
 		if !strings.Contains(opt, want) {

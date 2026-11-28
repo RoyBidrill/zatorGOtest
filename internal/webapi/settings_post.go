@@ -43,7 +43,7 @@ func init() {
 		"client_scope":      (*Server).postClientScope,
 		"wssize_ramp":       (*Server).postWssizeRamp,
 		"supersweep":        (*Server).postSupersweep,
-		"fwtype":            varSetting("FWTYPE", "Некорректное значение: ", "iptables", "nftables"),
+		"fwtype":            (*Server).postFWType,
 		"flowoffload":       varSetting("FLOWOFFLOAD", "Некорректное значение: ", "donttouch", "none", "software", "hardware"),
 		"ifaces":            (*Server).postIfaces,
 		"iface":             (*Server).postIfaces,
@@ -219,6 +219,25 @@ func (s *Server) postToggle(r *http.Request, p params, t toggle) (map[string]any
 	if t.state != nil {
 		c, _ := s.readConfig()
 		out["state"] = t.state(c)
+	}
+	return out, nil
+}
+
+func (s *Server) postFWType(r *http.Request, p params) (map[string]any, error) {
+	v := p.Get("value")
+	if v != "iptables" && v != "nftables" {
+		return nil, errf(http.StatusBadRequest, "Некорректное значение: "+v)
+	}
+	var fwStopWarn string
+	if cur, installed := s.readConfig(); installed {
+		fwStopWarn = s.stopPreviousFirewallIfChanged(r.Context(), cur.FWType(), v)
+	}
+	if err := s.editConfigs(func(c *config.Config) error { return c.Set("FWTYPE", v) }); err != nil {
+		return nil, err
+	}
+	out := map[string]any{"ok": true, "restarted": s.maybeRestart(r.Context(), p)}
+	if fwStopWarn != "" {
+		out["warning"] = fwStopWarn
 	}
 	return out, nil
 }

@@ -150,6 +150,7 @@ type Server struct {
 
 	appCfgMu sync.RWMutex // сериализует изменения zator.json (session/metrics)
 	metrics  *metrics.Manager
+	stopFW   func(context.Context) error
 }
 
 // New создаёт сервер.
@@ -522,6 +523,29 @@ func (s *Server) maybeRestart(ctx context.Context, p params) bool {
 		return false
 	}
 	return s.restartIfRunning(ctx)
+}
+
+func (s *Server) stopFirewallForSwitch(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if s.stopFW != nil {
+		return s.stopFW(ctx)
+	}
+	if s.app != nil {
+		return s.app.StopFirewall(ctx)
+	}
+	return nil
+}
+
+func (s *Server) stopPreviousFirewallIfChanged(ctx context.Context, oldFW, newFW string) string {
+	if oldFW == newFW || (oldFW != "iptables" && oldFW != "nftables") {
+		return ""
+	}
+	if err := s.stopFirewallForSwitch(ctx); err != nil {
+		return err.Error()
+	}
+	return ""
 }
 
 // Close stops an active SuperSweep or Blockcheck2 run and waits briefly for

@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/AloofLibra/zator/internal/config"
 	"github.com/AloofLibra/zator/internal/deploy"
 	"github.com/AloofLibra/zator/internal/fsutil"
 	"github.com/AloofLibra/zator/internal/service"
@@ -110,6 +111,11 @@ func (s *Server) postConfigRaw(r *http.Request, p params) (map[string]any, error
 		return nil, errf(http.StatusBadRequest, err.Error())
 	}
 	path := s.paths.ZapretConfig
+	var fwStopWarn string
+	if oldCfg, err := config.Load(path); err == nil {
+		newFW := config.Parse(content).FWType()
+		fwStopWarn = s.stopPreviousFirewallIfChanged(r.Context(), oldCfg.FWType(), newFW)
+	}
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -118,7 +124,11 @@ func (s *Server) postConfigRaw(r *http.Request, p params) (map[string]any, error
 	if err := fsutil.AtomicWriteFile(path, []byte(content), 0o644); err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "restarted": s.maybeRestart(r.Context(), p), "size": len(content)}, nil
+	out := map[string]any{"ok": true, "restarted": s.maybeRestart(r.Context(), p), "size": len(content)}
+	if fwStopWarn != "" {
+		out["warning"] = fwStopWarn
+	}
+	return out, nil
 }
 
 func readFileTail(path string, maxBytes int64) ([]byte, error) {

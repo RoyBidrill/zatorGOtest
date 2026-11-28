@@ -31,20 +31,22 @@ const (
 )
 
 var (
-	udpGamesPortRe     = regexp.MustCompile(`(^|,)1026-65531(,|$)`)
-	dnsPortRe          = regexp.MustCompile(`(^|,)53(,|$)`)
-	skipLineRe         = regexp.MustCompile(`^\s*--skip(\s|$)`)
-	filterTCPLineRe    = regexp.MustCompile(`^\s*--filter-tcp=`)
-	reasmDisableRe     = regexp.MustCompile(`^\s*--reasm-disable`)
-	udpGamesOffRe      = regexp.MustCompile(`^\s*--skip\s+--filter-udp=1026`)
-	udpGamesOnRe       = regexp.MustCompile(`^\s*--filter-udp=1026`)
-	dnsOnRe            = regexp.MustCompile(`^\s*--filter-udp=53\s*$`)
-	dnsOffRe           = regexp.MustCompile(`^\s*--skip\s+--filter-udp=53\s*$`)
-	wgSkipRe           = regexp.MustCompile(`^\s*--skip\s+--filter-l7=wireguard\s*$`)
-	blobMaxruFileRe    = regexp.MustCompile(`--blob=maxru:@/opt/(?:zapret2|zator)/files/fake/(\S+)`)
-	wgBlobRe           = regexp.MustCompile(`--blob=fakewgblob:@/opt/(?:zapret2|zator)/files/fake/(\S+)`)
-	wgRepeatsRe        = regexp.MustCompile(`blob=fakewgblob:repeats=([0-9]+)`)
-	rstGuardMarkerText = "--lua-desync=rst_guard_locked:key="
+	udpGamesPortRe       = regexp.MustCompile(`(^|,)1026-65531(,|$)`)
+	dnsPortRe            = regexp.MustCompile(`(^|,)53(,|$)`)
+	skipLineRe           = regexp.MustCompile(`^\s*--skip(\s|$)`)
+	filterTCPLineRe      = regexp.MustCompile(`^\s*--filter-tcp=`)
+	reasmDisableRe       = regexp.MustCompile(`^\s*--reasm-disable`)
+	udpGamesOffRe        = regexp.MustCompile(`^\s*--skip\s+--filter-udp=1026`)
+	udpGamesOnRe         = regexp.MustCompile(`^\s*--filter-udp=1026`)
+	dnsOnRe              = regexp.MustCompile(`^\s*--filter-udp=53\s*$`)
+	dnsOffRe             = regexp.MustCompile(`^\s*--skip\s+--filter-udp=53\s*$`)
+	wgSkipRe             = regexp.MustCompile(`^\s*--skip\s+--filter-l7=wireguard\s*$`)
+	blobMaxruFileRe      = regexp.MustCompile(`--blob=maxru:@/opt/(?:zapret2|zator)/files/fake/(\S+)`)
+	wgBlobRe             = regexp.MustCompile(`--blob=fakewgblob:@/opt/(?:zapret2|zator)/files/fake/(\S+)`)
+	wgRepeatsRe          = regexp.MustCompile(`blob=fakewgblob:repeats=([0-9]+)`)
+	rstGuardMarkerText   = "--lua-desync=rst_guard_locked:key="
+	rstGuardCircularText = "--lua-desync=circular_locked:key="
+	rstGuardOffMarker    = "#Z2R_RST_GUARD_OFF"
 )
 
 // ModeText возвращает человекочитаемое состояние режима для CLI/WebUI на

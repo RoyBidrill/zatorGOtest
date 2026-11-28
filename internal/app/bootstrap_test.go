@@ -86,11 +86,19 @@ func TestFirewallReloadCmdSelection(t *testing.T) {
 	if !ok || cmd.Name != want || !reflect.DeepEqual(cmd.Args, []string{"restart-fw"}) {
 		t.Fatalf("openrc firewallReloadCmd = %+v (ok=%t), want %s", cmd, ok, want)
 	}
+	stopCmd, ok := openrcApp.firewallStopCmd(root)
+	if !ok || stopCmd.Name != want || !reflect.DeepEqual(stopCmd.Args, []string{"stop_fw"}) {
+		t.Fatalf("openrc firewallStopCmd = %+v (ok=%t), want %s stop_fw", stopCmd, ok, want)
+	}
 
 	procdApp := NewWith(p, platform.Platform{Kind: platform.KindOpenWRT, InitSystem: platform.InitProcd})
 	cmd, ok = procdApp.firewallReloadCmd(root)
 	wantProcd := filepath.Join(root, "etc", "init.d", "zapret2")
 	if !ok || cmd.Name != wantProcd || !reflect.DeepEqual(cmd.Args, []string{"restart-fw"}) {
 		t.Fatalf("procd firewallReloadCmd = %+v (ok=%t), want %s", cmd, ok, wantProcd)
+	}
+	stopCmd, ok = procdApp.firewallStopCmd(root)
+	if !ok || stopCmd.Name != wantProcd || !reflect.DeepEqual(stopCmd.Args, []string{"stop_fw"}) {
+		t.Fatalf("procd firewallStopCmd = %+v (ok=%t), want %s stop_fw", stopCmd, ok, wantProcd)
 	}
 }

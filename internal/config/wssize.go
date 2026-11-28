@@ -31,7 +31,7 @@ func (c *Config) EnsureWssizeRampProfile(zatorRoot string) (bool, error) {
 		"--in-range=a",
 		"--payload=all,empty",
 		"--lua-desync=wssize_ramp${Z2R_WSSIZE_RAMP_ARGS}",
-		"--in-range=-s32768 --lua-desync=rst_guard_locked:key=2:exclude_substrings=" + exclude + ":payload=tls_client_hello",
+		"--in-range=-s32768 --lua-desync=rst_guard_locked:key=2:allow_nohost=1:exclude_substrings=" + exclude + ":payload=tls_client_hello",
 		"--import=z2r_tcp_tls_common",
 	}
 	lines := strings.Split(opt, "\n")

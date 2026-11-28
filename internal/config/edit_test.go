@@ -196,14 +196,59 @@ func TestRSTGuardIgnoresComments(t *testing.T) {
 	if got := c.RSTGuardText(); got != "выключен" {
 		t.Errorf("после выключения: %q", got)
 	}
-	if !strings.Contains(c.String(), "# ") && !strings.Contains(c.String(), "#") {
-		t.Error("строка должна быть закомментирована, а не удалена")
+	got := c.String()
+	if !strings.Contains(got, rstGuardOffMarker+"\n  --lua-desync=circular_locked:key=foo\n") {
+		t.Errorf("при выключении должен ставиться маркер и circular_locked:\n%s", got)
 	}
 	if err := c.SetRSTGuard(true); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.RSTGuardText(); got != "включен" {
 		t.Errorf("после включения: %q", got)
+	}
+	if !strings.Contains(c.String(), "  --lua-desync=rst_guard_locked:key=foo\n") || strings.Contains(c.String(), rstGuardOffMarker) {
+		t.Errorf("после включения не восстановилась исходная строка:\n%s", c.String())
+	}
+}
+
+func TestSetRSTGuardPreservesCircularLockedAndRoundTrips(t *testing.T) {
+	c := loadDefault(t)
+	orig := c.String()
+	if err := c.SetRSTGuard(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.RSTGuardText(); got != "выключен" {
+		t.Fatalf("RSTGuardText = %q, want выключен", got)
+	}
+	args := strings.Join(c.BuildNfqws2Args(), " ")
+	want := "--lua-desync=circular_locked:key=2:allow_nohost=1:exclude_substrings=/opt/zator/lists/netrogat_substrings.txt:payload=tls_client_hello"
+	if !strings.Contains(args, want) {
+		t.Fatalf("BuildNfqws2Args missing %q:\n%s", want, args)
+	}
+	if strings.Contains(args, "rst_guard_locked") {
+		t.Fatalf("BuildNfqws2Args still contains rst_guard_locked:\n%s", args)
+	}
+	if err := c.SetRSTGuard(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.RSTGuardText(); got != "включен" {
+		t.Fatalf("RSTGuardText = %q, want включен", got)
+	}
+	if c.String() != orig {
+		t.Fatal("SetRSTGuard(false) -> SetRSTGuard(true) не вернул исходный config")
+	}
+}
+
+func TestSetRSTGuardEnablesLegacyCommentedLine(t *testing.T) {
+	c := Parse("#--in-range=-s32768 --lua-desync=rst_guard_locked:key=2:payload=tls_client_hello\n")
+	if err := c.SetRSTGuard(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.RSTGuardText(); got != "включен" {
+		t.Fatalf("RSTGuardText = %q, want включен", got)
+	}
+	if strings.TrimSpace(c.String()) != "--in-range=-s32768 --lua-desync=rst_guard_locked:key=2:payload=tls_client_hello" {
+		t.Fatalf("unexpected uncommented config: %q", c.String())
 	}
 }
 

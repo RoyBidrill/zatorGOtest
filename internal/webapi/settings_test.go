@@ -805,3 +805,60 @@ func TestReadFileTail(t *testing.T) {
 		t.Fatal("expected error for missing file")
 	}
 }
+
+func TestFWTypeSwitchStopsPreviousFirewallBeforeSave(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	var calls []string
+	var nextErr error
+	e.srv.stopFW = func(context.Context) error {
+		calls = append(calls, liveConfig(t, e).FWType())
+		return nextErr
+	}
+
+	resp, out := e.post("/cgi-bin/settings.cgi", "setting", "fwtype", "value", "nftables")
+	wantOK(t, resp, out)
+	if len(calls) != 1 || calls[0] != "iptables" {
+		t.Fatalf("stopFW calls on iptables->nftables = %v, want [iptables]", calls)
+	}
+	if liveConfig(t, e).FWType() != "nftables" {
+		t.Fatalf("FWTYPE = %q, want nftables", liveConfig(t, e).FWType())
+	}
+	if _, hasWarn := out["warning"]; hasWarn {
+		t.Fatalf("unexpected warning: %v", out["warning"])
+	}
+
+	// Same backend must not stop firewall again.
+	calls = nil
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "fwtype", "value", "nftables")
+	wantOK(t, resp, out)
+	if len(calls) != 0 {
+		t.Fatalf("unexpected stopFW calls on same fwtype: %v", calls)
+	}
+
+	// Failure in stopFW still allows switching away from a broken backend with warning.
+	nextErr = os.ErrPermission
+	calls = nil
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "fwtype", "value", "iptables")
+	wantOK(t, resp, out)
+	if len(calls) != 1 || calls[0] != "nftables" {
+		t.Fatalf("stopFW calls on nftables->iptables = %v, want [nftables]", calls)
+	}
+	if liveConfig(t, e).FWType() != "iptables" {
+		t.Fatalf("FWTYPE = %q, want iptables", liveConfig(t, e).FWType())
+	}
+	if warn, _ := out["warning"].(string); !strings.Contains(warn, "permission") {
+		t.Fatalf("expected warning with stopFW error, got %v", out["warning"])
+	}
+
+	// postConfigRaw switching FWTYPE also stops previous backend while old FWTYPE is on disk.
+	nextErr = nil
+	calls = nil
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "config_raw", "value", "NFQWS2_OPT=\"\n--qnum=300\n\"\nFWTYPE=nftables\n")
+	wantOK(t, resp, out)
+	if len(calls) != 1 || calls[0] != "iptables" {
+		t.Fatalf("stopFW calls on config_raw switch = %v, want [iptables]", calls)
+	}
+	if liveConfig(t, e).FWType() != "nftables" {
+		t.Fatalf("config_raw FWTYPE = %q, want nftables", liveConfig(t, e).FWType())
+	}
+}
