@@ -40,6 +40,9 @@ export const supersweepStart = (opts: {
   quic_rounds?: number
   use_wssize?: boolean
   random_order?: boolean
+  domain_only?: boolean
+  stop_on_first?: boolean
+  add_to_custom?: boolean
 } = {}) => {
   const body: Record<string, string> = { setting: 'supersweep', value: 'start' }
   if (opts.scope) body.scope = opts.scope
@@ -51,6 +54,9 @@ export const supersweepStart = (opts: {
   if (opts.quic_rounds) body.quic_rounds = String(opts.quic_rounds)
   if (opts.use_wssize !== undefined) body.use_wssize = opts.use_wssize ? '1' : '0'
   if (opts.random_order !== undefined) body.random_order = opts.random_order ? '1' : '0'
+  if (opts.domain_only !== undefined) body.domain_only = opts.domain_only ? '1' : '0'
+  if (opts.stop_on_first !== undefined) body.stop_on_first = opts.stop_on_first ? '1' : '0'
+  if (opts.add_to_custom !== undefined) body.add_to_custom = opts.add_to_custom ? '1' : '0'
   return api<{ ok: boolean; started?: boolean }>('/api/settings', formBody(body))
 }
 
@@ -257,10 +263,10 @@ export const domains = {
   check: (domain: string) =>
     api<ApplyResult>('/api/domains',
       formBody({ list: 'custom_rkn', action: 'check', domain })),
-  set_strategy: (domain: string, strategy: string, scope = 'default') =>
-    domainsPost({ list: 'custom_rkn', action: 'set_strategy', domain, strategy, scope }),
-  clear_strategy: (domain: string, scope = 'default') =>
-    domainsPost({ list: 'custom_rkn', action: 'clear_strategy', domain, scope }),
+  set_strategy: (domain: string, strategy: string, scope = 'default', proto?: 'tls' | 'udp') =>
+    domainsPost({ list: 'custom_rkn', action: 'set_strategy', domain, strategy, scope, ...(proto ? { proto } : {}) }),
+  clear_strategy: (domain: string, scope = 'default', proto?: 'tls' | 'udp') =>
+    domainsPost({ list: 'custom_rkn', action: 'clear_strategy', domain, scope, ...(proto ? { proto } : {}) }),
 }
 
 export const logout = () => api<{ ok: boolean }>('/api/logout', formBody({}))

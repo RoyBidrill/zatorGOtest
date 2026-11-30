@@ -123,9 +123,17 @@ func (s *Store) RemapLocks(
 					out = append(out, rw.raw)
 					continue
 				}
-				pk := profKey{rw.rec.Profile, rw.rec.Proto}
+				lookupProf := rw.rec.Profile
+				if IsCustomDomain(rw.rec.Profile) {
+					if rw.rec.Proto == ProtoUDP {
+						lookupProf = "5"
+					} else {
+						lookupProf = "3"
+					}
+				}
+				pk := profKey{lookupProf, rw.rec.Proto}
 				cur := int(rw.rec.Strategy)
-				rk := remapKey{rw.rec.Profile, rw.rec.Proto, cur}
+				rk := remapKey{lookupProf, rw.rec.Proto, cur}
 				if nv, hasRemap := remapMap[rk]; hasRemap {
 					changed = true
 					if nv <= 0 {

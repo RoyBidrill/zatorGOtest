@@ -252,8 +252,10 @@ type RKNSweepConfig struct {
 	Order   []int
 	TLSPref netcheck.TLSPref
 	// Pause — интервал между проверками и доменами (РКН: 60 с по умолчанию).
-	Pause      time.Duration
-	GreenPause time.Duration
+	Pause       time.Duration
+	GreenPause  time.Duration
+	// StopOnFirst завершает подбор для домена на первой зелёной (TokenOK) стратегии.
+	StopOnFirst bool
 
 	OnTry    func(domain string, strategy int)
 	OnRow    func(row ProgressRow, cov CoverageRow)
@@ -290,6 +292,7 @@ func (e *Env) SweepRKN(ctx context.Context, cfg RKNSweepConfig) (RKNSweepResult,
 	res.Reference = cfg.Targets[0].Domain
 
 	var runErr error
+	doneTargets := 0
 loop:
 	for di, t := range cfg.Targets {
 		if ctx.Err() != nil {
@@ -297,8 +300,10 @@ loop:
 		}
 		// Пауза между доменами уже выдержана после последней проверки
 		// предыдущего домена.
+		targetDone := true
 		for _, s := range order {
 			if ctx.Err() != nil {
+				targetDone = false
 				break loop
 			}
 			if cfg.OnTry != nil {
@@ -308,6 +313,7 @@ loop:
 				Domain: t.Domain, Strategy: s, Label: t.Domain, URL: t.URL, TLSPref: cfg.TLSPref,
 			})
 			if err != nil {
+				targetDone = false
 				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 					runErr = err
 				}
@@ -328,6 +334,9 @@ loop:
 				cfg.OnRow(row, cov)
 			}
 
+			if cfg.StopOnFirst && tr.Verdict == TokenOK {
+				break
+			}
 			if di == len(cfg.Targets)-1 && s == order[len(order)-1] {
 				continue // после последней проверки пауза не нужна
 			}
@@ -339,16 +348,33 @@ loop:
 				cfg.OnPacing(s, pause)
 			}
 			if err := e.sleep(ctx, pause); err != nil {
+				targetDone = false
+				break loop
+			}
+		}
+		if targetDone {
+			doneTargets++
+		}
+		if cfg.StopOnFirst && targetDone && di < len(cfg.Targets)-1 {
+			pause := cfg.Pause
+			if cfg.GreenPause > 0 {
+				pause = cfg.GreenPause
+			}
+			if err := e.sleep(ctx, pause); err != nil {
 				break loop
 			}
 		}
 	}
 
-	probed := map[int]bool{}
-	for _, c := range res.Coverage {
-		probed[c.Strategy] = true
+	if cfg.StopOnFirst {
+		res.Interrupted = doneTargets < len(cfg.Targets) || runErr != nil || ctx.Err() != nil
+	} else {
+		probed := map[int]bool{}
+		for _, c := range res.Coverage {
+			probed[c.Strategy] = true
+		}
+		res.Interrupted = len(probed) < len(order)
 	}
-	res.Interrupted = len(probed) < len(order)
 	res.Winner = RKNWinners(len(cfg.Targets), res.Coverage)
 	return res, runErr
 }

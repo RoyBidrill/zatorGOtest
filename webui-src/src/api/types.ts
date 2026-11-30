@@ -252,6 +252,12 @@ export interface SupersweepPayload {
   total: number
   use_wssize?: boolean
   random_order?: boolean
+  domain_only?: boolean
+  stop_on_first?: boolean
+  add_to_custom?: boolean
+  custom_added?: boolean
+  restarted?: boolean
+  notice?: string
   error?: string
   workers: {
     name: string
@@ -295,6 +301,7 @@ export interface BackupsPayload {
 export interface DomainItem {
   value: string
   strategy?: number
+  udp_strategy?: number
   ip?: string
   observed_at?: number
   source?: string
@@ -327,6 +334,7 @@ export interface DomainsListPayload {
   items?: DomainItem[]
   is_custom_rkn?: boolean
   max_strategy?: number
+  max_udp_strategy?: number
   collection?: string
   /** Per-SNI (sn-*) auto-locks for profile 2 */
   auto_locks?: GooglevideoAutoLock[]
@@ -529,6 +537,7 @@ export interface MetricsDPIDomainEvent {
   action: 'desync' | 'excluded' | 'disabled' | 'auto' | string
   event: 'ok' | 'rst_drop' | 'stall' | 'tls_alert' | 'h2_err' | 'block_page' | 'dpi_stub' | string
   count?: number
+  lock_source?: 'domain' | 'pop' | 'profile' | 'auto' | 'default' | string
 }
 
 export interface MetricsAutoLockedStats {

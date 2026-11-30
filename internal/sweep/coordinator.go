@@ -125,6 +125,13 @@ type Params struct {
 	// что URLs доступны в памяти координатора; любая другая непустая строка
 	// помечает результаты Googlevideo как unknown и не даёт выбрать победителя.
 	MediaStatus string
+	// DomainOnly ограничивает быстрый подбор (QuickProfile 1..4) одним доменом:
+	// пробный лок и итоговая фиксация пишутся только для domain/tls, профиль не меняется.
+	DomainOnly bool
+	// StopOnFirst останавливает перебор при первой зелёной (TokenOK) стратегии.
+	StopOnFirst bool
+	// AddToCustom передаёт в WebUI разрешение на автодобавление домена в TCP_Custom и рестарт.
+	AddToCustom bool
 }
 
 // DefaultParams возвращает значения по умолчанию из supersweep.sh.
@@ -282,6 +289,54 @@ func (c *Coordinator) Wait() (Report, error) {
 	return c.final, c.err
 }
 
+// UpdatePostApplyNote дописывает итог пост-обработки (например, добавление домена
+// в TCP_Custom.txt и рестарт zapret2) в status, final и last-report.tsv.
+func (c *Coordinator) UpdatePostApplyNote(started int64, customAdded, restarted bool, notice string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.running || started == 0 {
+		return
+	}
+	stPath := filepath.Join(c.cfg.Dir, fileStatus)
+	st := readKV(stPath)
+	if len(st) == 0 || int64(atoi(st["started"])) != started {
+		return
+	}
+	st["custom_added"] = b2s(customAdded)
+	st["restarted"] = b2s(restarted)
+	cleanNotice := strings.TrimSpace(cleanField(notice))
+	if cleanNotice != "" {
+		st["notice"] = cleanNotice
+	} else {
+		delete(st, "notice")
+	}
+	order := []string{
+		"state", "scope", "started", "updated", "tls_pref", "pause", "settle", "rkn_par",
+		"alive", "multi_active", "use_wssize", "random_order", "domain_only", "stop_on_first",
+		"add_to_custom", "custom_added", "restarted", "notice", "domains", "error",
+	}
+	seen := make(map[string]bool, len(order))
+	rows := make(kv, 0, len(st))
+	for _, k := range order {
+		if v, ok := st[k]; ok {
+			rows = append(rows, [2]string{k, v})
+			seen[k] = true
+		}
+	}
+	for k, v := range st {
+		if !seen[k] {
+			rows = append(rows, [2]string{k, v})
+		}
+	}
+	_ = writeKV(stPath, rows)
+	if rep, err := ReadReport(c.cfg.Dir, ReportOptions{Final: true}); err == nil && rep.Available {
+		c.final = rep
+		if c.cfg.ArchiveDir != "" {
+			_ = fsutil.AtomicWriteFile(filepath.Join(c.cfg.ArchiveDir, LastReportFile), []byte(rep.TSV()), 0o644)
+		}
+	}
+}
+
 // Run выполняет суперавтопрогон и блокируется до конца. Возвращает итоговый
 // отчёт. Отмена (ctx или cancel-файл) — не ошибка: state=cancelled. Ошибка —
 // при невалидных параметрах, занятом lock, подмене DNS (до начала прогона)
@@ -382,6 +437,14 @@ func (c *Coordinator) prepare(ctx context.Context, p Params) (*run, error) {
 	if p.QuickProfile < 0 || p.QuickProfile > 5 {
 		return nil, fmt.Errorf("sweep: некорректный профиль быстрого подбора %d", p.QuickProfile)
 	}
+	if p.DomainOnly {
+		if p.QuickProfile == 5 {
+			return nil, fmt.Errorf("быстрый подбор только для домена недоступен для UDP-профиля 5 (YouTube + RKN QUIC)")
+		}
+		if p.QuickProfile < 1 || p.QuickProfile > 4 {
+			return nil, fmt.Errorf("sweep: режим только для домена требует профиля 1..4")
+		}
+	}
 	domains := p.Domains
 	if p.QuickProfile != 0 {
 		domains = nil
@@ -396,8 +459,19 @@ func (c *Coordinator) prepare(ctx context.Context, p Params) (*run, error) {
 	if p.QuickProfile != 0 && strings.TrimSpace(p.QuickAddress) != "" && len(targets) == 0 {
 		return nil, fmt.Errorf("sweep: некорректный адрес быстрого подбора")
 	}
+	if p.DomainOnly && len(targets) == 0 {
+		return nil, fmt.Errorf("sweep: укажите корректный домен для подбора стратегии")
+	}
 	if p.QuickProfile == 3 && len(targets) == 0 || p.QuickProfile == 0 && len(targets) == 0 {
 		return nil, ErrNoDomains
+	}
+	if p.DomainOnly {
+		if p.QuickProfile == 3 && p.RKNPause == DefaultRKNPause {
+			p.RKNPause = DefaultDomainPause
+		}
+		if _, isRealProbe := c.cfg.Probe.(*NfqwsProbe); isRealProbe {
+			p.Settle = 100 * time.Millisecond
+		}
 	}
 	maxes := map[int]int{}
 	var reqProfiles []int
@@ -686,6 +760,9 @@ func (r *run) writeStatusLocked() error {
 		{"multi_active", b2s(r.multiActive)},
 		{"use_wssize", b2s(r.useWssize)},
 		{"random_order", b2s(r.p.RandomOrder)},
+		{"domain_only", b2s(r.p.DomainOnly)},
+		{"stop_on_first", b2s(r.p.StopOnFirst)},
+		{"add_to_custom", b2s(r.p.AddToCustom)},
 		{"domains", strings.Join(urls, " ")},
 		{"error", sanitizeReportError(r.firstErr())},
 	})
@@ -1715,8 +1792,15 @@ func (r *run) runProfile(ctx context.Context, s workerSpec) error {
 	if r.p.RandomOrder {
 		order = r.shuffledOrder(s.max)
 	}
+	var domain string
+	protos := s.protos
+	if r.p.DomainOnly && len(r.targets) > 0 {
+		domain = r.targets[0].Domain
+		protos = []string{"tls"}
+	}
 	res, err := env.AutoSweepProfile(ctx, ProfileSweepConfig{
-		Name: s.name, Profile: s.profile, Protos: s.protos, Label: s.label, URL: s.url,
+		Name: s.name, Profile: s.profile, Domain: domain, Protos: protos, StopOnFirst: r.p.StopOnFirst,
+		Label: s.label, URL: s.url,
 		Max: s.max, Order: order, TLSPref: r.p.TLSPref, Pause: s.pause, GreenPause: r.p.GreenPause,
 		MarkUnknown:  s.name == WorkerGV && r.p.MediaStatus != "" && r.p.MediaStatus != "ready",
 		MediaURLs:    mediaArg,
@@ -1947,7 +2031,7 @@ func (r *run) runRKN(ctx context.Context) error {
 	env := r.env(3)
 	res, err := env.SweepRKN(ctx, RKNSweepConfig{
 		Targets: r.targets, Max: r.maxes[3], Order: order,
-		TLSPref: r.p.TLSPref, Pause: r.p.RKNPause, GreenPause: r.p.GreenPause,
+		TLSPref: r.p.TLSPref, Pause: r.p.RKNPause, GreenPause: r.p.GreenPause, StopOnFirst: r.p.StopOnFirst,
 		OnTry: func(domain string, n int) {
 			_ = fsutil.AtomicWriteFile(r.path(currentFile(WorkerRKN)), []byte(domain+"\t"+strconv.Itoa(n)+"\n"), 0o644)
 		},
@@ -2048,30 +2132,50 @@ func (r *run) settleWorker(name string) {
 		} else {
 			winner = atoi(best["winner"])
 		}
-		var coverage []CoverageRow
-		if rknRes != nil {
-			coverage = rknRes.Coverage
-		} else {
-			coverage = parseCoverage(readTSV(r.path(fileCoverage)))
-		}
-		for _, d := range DomainWinners(coverage) {
-			if d.Rank != 0 {
-				continue
+		if r.p.DomainOnly || r.p.QuickProfile == 0 {
+			var coverage []CoverageRow
+			if rknRes != nil {
+				coverage = rknRes.Coverage
+			} else {
+				coverage = parseCoverage(readTSV(r.path(fileCoverage)))
 			}
-			if err := r.setLocks(d.Domain, []string{"tls"}, d.Strategy); err != nil {
-				r.c.logf("РКН: не удалось применить %s=%d: %v", d.Domain, d.Strategy, err)
-				continue
+			for _, d := range DomainWinners(coverage) {
+				if d.Rank != 0 {
+					continue
+				}
+				if err := r.setLocks(d.Domain, []string{"tls"}, d.Strategy); err != nil {
+					r.c.logf("РКН: не удалось применить %s=%d: %v", d.Domain, d.Strategy, err)
+					continue
+				}
+				r.noteApplied("domain", d.Domain, d.Strategy)
+				r.c.logf("РКН: домен %s — применена стратегия %d", d.Domain, d.Strategy)
 			}
-			r.noteApplied("domain", d.Domain, d.Strategy)
-			r.c.logf("РКН: домен %s — применена стратегия %d", d.Domain, d.Strategy)
+			marker = "domains"
 		}
-		marker = "domains"
 	} else if hasProfile {
 		if profile.BestKind != BestKindWarn {
 			winner = profile.Best
 		}
 	} else if best["best_kind"] != BestKindWarn {
 		winner = atoi(best["best"])
+	}
+
+	if r.p.DomainOnly {
+		if name != WorkerRKN && winner > 0 && len(r.targets) > 0 {
+			targetDomain := r.targets[0].Domain
+			if err := r.setLocks(targetDomain, []string{"tls"}, winner); err != nil {
+				r.c.logf("Домен %s (профиль %d): не удалось применить стратегию %d: %v", targetDomain, pkey, winner, err)
+				marker = "error"
+			} else {
+				marker = strconv.Itoa(winner)
+				r.noteApplied("domain", targetDomain, winner)
+				r.c.logf("Домен %s (профиль %d): применена стратегия %d", targetDomain, pkey, winner)
+			}
+		} else if name == WorkerRKN && winner == 0 {
+			r.c.logf("РКН: зелёная стратегия для домена не найдена — лок не менялся")
+		}
+		finish()
+		return
 	}
 
 	protos := config.ProfileProtos(pkey)

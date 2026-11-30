@@ -1245,8 +1245,12 @@ function circular_locked(ctx, desync)
 
   local scope = desync_client_scope(desync)
   local locked = nil
+  local lock_source = "default"
   if host and host ~= "" then
     locked = locked_strategy_for_host(host, proto, scope)
+    if locked ~= nil then
+      lock_source = "domain"
+    end
   end
   -- Profile 2 uses circular_locked in the stable default config. Consume only
   -- verified Go/Lua auto-locks; transfer seeds remain proposals, and an
@@ -1256,19 +1260,23 @@ function circular_locked(ctx, desync)
     if not AUTO_LOCKED_DISABLED then
       locked = slm_get_verified_auto_locked(base_profile, host, scope)
       if locked then
+        lock_source = "pop"
         DLOG("circular_locked: verified Googlevideo hostkey lock "..tostring(locked))
       end
     end
   end
   if locked == nil then
     locked = locked_strategy_for_profile(base_profile, proto, scope)
-    if locked and host and host ~= "" and profile ~= base_profile then
-      DLOG("circular_locked: fallback lock profile="..base_profile.." for host profile="..profile)
+    if locked ~= nil then
+      lock_source = "profile"
+      if host and host ~= "" and profile ~= base_profile then
+        DLOG("circular_locked: fallback lock profile="..base_profile.." for host profile="..profile)
+      end
     end
   end
   if locked == 0 then
     if z2r_metrics_poll and z2r_metrics_poll() then
-      z2r_metrics_domain(desync, gate_host or host, base_profile, proto, 0, "disabled", "ok")
+      z2r_metrics_domain(desync, gate_host or host, base_profile, proto, 0, "disabled", "ok", lock_source)
     end
     DLOG("circular_locked: profile disabled by lock 0 profile="..profile)
     return circular_locked_passthrough(ctx, desync)
@@ -1319,7 +1327,7 @@ function circular_locked(ctx, desync)
   local verdict = VERDICT_PASS
   DLOG("circular_locked: current strategy "..hrec.nstrategy.." profile="..profile)
   if z2r_metrics_poll and z2r_metrics_poll() then
-    z2r_metrics_domain(desync, gate_host or host, base_profile, proto, hrec.nstrategy, "desync", "ok")
+    z2r_metrics_domain(desync, gate_host or host, base_profile, proto, hrec.nstrategy, "desync", "ok", lock_source)
   end
   while true do
     local instance = plan_instance_pop(desync)

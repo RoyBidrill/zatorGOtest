@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { fetchSupersweep, supersweepCancel, supersweepStart } from '../../api/endpoints'
 import type { SupersweepPayload } from '../../api/types'
 import { busyActive, busyButton, withBusy } from '../../stores/busy'
@@ -19,9 +20,14 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{ started: []; cancelled: [] }>()
 
+const route = useRoute()
+
 type SweepMode = 'full' | 'quick'
 
 const sweepMode = ref<SweepMode>('full')
+const quickTarget = ref<'profile' | 'domain'>('profile')
+const stopOnFirst = ref(true)
+const addToCustom = ref(true)
 const data = ref<SupersweepPayload | null>(null)
 const loading = ref(false)
 const error = ref('')
@@ -53,7 +59,7 @@ const phaseLabels: Record<string, string> = {
   gv: 'Googlevideo (2)',
   ds: 'Discord (4)',
   rkn: 'Домены РКН (3)',
-  quic: 'YouTube QUIC (5)',
+  quic: 'YouTube + RKN QUIC (5)',
   apply: 'Применение результатов',
 }
 const verdicts = { ok: 'Работает', warn: 'С предупреждением', fail: 'Не работает', unknown: 'Не проверено' }
@@ -100,23 +106,59 @@ watch(() => wssizeRampSettings.value?.enabled, (enabled) => {
     useWssize.value = enabled
   }
 }, { immediate: true })
+watch(quickTarget, (next) => {
+  if (next === 'domain' && quickProfile.value === 5) {
+    quickProfile.value = 3
+  }
+  if (next === 'profile' && !quickAddress.value.trim()) {
+    quickAddress.value = quickAddressDefaults[quickProfile.value] || ''
+  }
+})
 watch(quickProfile, (next, previous) => {
+  if (quickTarget.value !== 'profile') return
   const current = quickAddress.value.trim()
   if (!current || current === quickAddressDefaults[previous]) {
     quickAddress.value = quickAddressDefaults[next] || ''
   }
 })
+function applyRouteQuery() {
+  const q = route.query
+  const qMode = String(q.mode || '')
+  const qDomainOnly = String(q.domain_only || '')
+  const qProfile = Number(q.profile)
+  const qDomain = String(q.domain || q.address || '').trim()
+  if (qMode === 'quick' || qDomainOnly === '1' || qDomain || (Number.isInteger(qProfile) && qProfile >= 1 && qProfile <= 5)) {
+    sweepMode.value = 'quick'
+  }
+  if (qDomainOnly === '1') {
+    quickTarget.value = 'domain'
+  }
+  if (Number.isInteger(qProfile) && qProfile >= 1 && qProfile <= 5) {
+    quickProfile.value = (quickTarget.value === 'domain' && qProfile === 5) ? 3 : qProfile
+  }
+  if (qDomain) {
+    quickAddress.value = qDomain
+  }
+}
+watch(() => route.query, applyRouteQuery, { immediate: true })
 
 const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0
 const strategy = (value: unknown) => value === null || count(value)
 const text = (value: unknown) => typeof value === 'string'
+const optBool = (value: unknown) => value === undefined || typeof value === 'boolean'
 function valid(value: SupersweepPayload) {
   return value && typeof value.available === 'boolean' && typeof value.active === 'boolean' &&
     Object.prototype.hasOwnProperty.call(states, value.state) && ['none', 'live', 'saved'].includes(value.source) &&
     [value.started, value.updated, value.completed, value.total].every(count) &&
     text(value.scope) && text(value.phase) &&
-    (value.use_wssize === undefined || typeof value.use_wssize === 'boolean') &&
-    (value.random_order === undefined || typeof value.random_order === 'boolean') &&
+    optBool(value.use_wssize) &&
+    optBool(value.random_order) &&
+    optBool(value.domain_only) &&
+    optBool(value.stop_on_first) &&
+    optBool(value.add_to_custom) &&
+    optBool(value.custom_added) &&
+    optBool(value.restarted) &&
+    (value.notice === undefined || text(value.notice)) &&
     (value.error === undefined || text(value.error)) &&
     Array.isArray(value.workers) && value.workers.every((worker) => worker &&
       [worker.name, worker.label, worker.current_target, worker.greens, worker.warns, worker.applied].every(text) &&
@@ -211,15 +253,23 @@ async function startRun() {
 }
 
 async function startQuickRun() {
-  if (quickProfile.value !== 5 && !quickAddress.value.trim()) {
-    showToast('Укажите адрес для быстрого подбора', 'error')
+  const isDomainOnly = quickTarget.value === 'domain'
+  if (isDomainOnly && quickProfile.value === 5) {
+    showToast('Быстрый подбор только для домена недоступен для UDP-профиля 5', 'error')
     return
   }
+  if ((quickProfile.value !== 5 || isDomainOnly) && !quickAddress.value.trim()) {
+    showToast('Укажите домен или адрес для быстрого подбора', 'error')
+    return
+  }
+  const addr = quickAddress.value.trim()
   const ok = await confirmDialog({
-    title: 'Запустить быстрый подбор?',
+    title: isDomainOnly ? 'Подобрать стратегию для домена?' : 'Запустить быстрый подбор?',
     message: quickProfile.value === 5
       ? `Будут проверены QUIC/HTTP3-стратегии профиля 5 на живом nfqws2 (раундов: ${quicRounds.value}); победитель применится автоматически.`
-      : `Будут проверены стратегии профиля ${quickProfile.value} для ${quickAddress.value.trim()}; зелёный победитель будет применён автоматически.`,
+      : isDomainOnly
+        ? `Будут проверены стратегии профиля ${quickProfile.value} для ${addr}; зелёный победитель применится только к этому домену (стратегия профиля не изменится).`
+        : `Будут проверены стратегии профиля ${quickProfile.value} для ${addr}; зелёный победитель будет применён автоматически.`,
   })
   if (!ok) return
   try {
@@ -228,12 +278,15 @@ async function startQuickRun() {
         scope: runScope.value || 'default',
         tls_pref: tlsPref.value,
         quick_profile: quickProfile.value,
-        address: quickAddress.value,
+        address: addr,
         quic_rounds: quickProfile.value === 5 ? quicRounds.value : undefined,
         use_wssize: quickProfile.value === 2 ? useWssize.value : false,
         random_order: quickProfile.value !== 5 ? randomOrder.value : false,
+        domain_only: isDomainOnly,
+        stop_on_first: isDomainOnly ? stopOnFirst.value : undefined,
+        add_to_custom: isDomainOnly ? addToCustom.value : undefined,
       })
-      showToast('Быстрый подбор запущен')
+      showToast(isDomainOnly ? `Запущен подбор стратегии для ${addr}` : 'Быстрый подбор запущен')
       emit('started')
       wasActive = true
       await refresh()
@@ -310,6 +363,10 @@ defineExpose({ refresh })
 
     <div v-if="data?.error" class="notice-banner is-warn" role="alert">
       <span><strong>Прогон остановлен:</strong> {{ data.error }}</span>
+    </div>
+
+    <div v-if="data?.notice" class="notice-banner is-info" role="status">
+      <span>{{ data.notice }}</span>
     </div>
 
     <section v-if="!active" class="panel" aria-labelledby="supersweep-title">
@@ -449,6 +506,31 @@ defineExpose({ refresh })
       </template>
 
       <template v-else>
+        <div class="sweep-target-bar">
+          <span>Область применения быстрого подбора</span>
+          <div class="seg-group seg-sm" role="tablist" aria-label="Цель быстрого подбора">
+            <button
+              type="button"
+              role="tab"
+              :disabled="busyActive || active"
+              :aria-selected="quickTarget === 'profile'"
+              :class="{ active: quickTarget === 'profile' }"
+              @click="quickTarget = 'profile'"
+            >
+              Для профиля
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :disabled="busyActive || active"
+              :aria-selected="quickTarget === 'domain'"
+              :class="{ active: quickTarget === 'domain' }"
+              @click="quickTarget = 'domain'"
+            >
+              Только для домена
+            </button>
+          </div>
+        </div>
         <div class="grid-2 sweep-form">
           <label class="field">
             <span>Scope</span>
@@ -463,7 +545,7 @@ defineExpose({ refresh })
               <option :value="2">Googlevideo media (2)</option>
               <option :value="3">Домен РКН (3)</option>
               <option :value="4">Discord (4)</option>
-              <option :value="5">YouTube QUIC / HTTP3 (5)</option>
+              <option :value="5" :disabled="quickTarget === 'domain'">YouTube + RKN QUIC / HTTP3 (5)</option>
             </select>
           </label>
           <label v-if="quickProfile !== 5" class="field">
@@ -482,13 +564,33 @@ defineExpose({ refresh })
             </select>
           </label>
           <label class="field">
-            <span>Адрес проверки</span>
+            <span>{{ quickTarget === 'domain' ? 'Домен для подбора' : 'Адрес проверки' }}</span>
             <input
               v-model="quickAddress"
               :disabled="busyActive || active"
-              :placeholder="quickProfile === 5 ? 'Необязательно (видеопоток YouTube QUIC)' : 'www.youtube.com'"
+              :placeholder="quickProfile === 5 ? 'Необязательно (видеопоток YouTube + RKN QUIC)' : quickTarget === 'domain' ? 'api.x.com' : 'www.youtube.com'"
             >
           </label>
+          <template v-if="quickTarget === 'domain'">
+            <div class="field-full sweep-option-group">
+              <label class="toggle-row">
+                <span>Остановиться на первой рабочей стратегии</span>
+                <input v-model="stopOnFirst" type="checkbox" :disabled="busyActive || active">
+              </label>
+              <p class="sweep-option-hint">
+                Прекращает перебор после первой зелёной (TLS OK) стратегии — значительно ускоряет подбор для отдельного домена (в профиле 3 пауза уменьшена до 5 с).
+              </p>
+            </div>
+            <div class="field-full sweep-option-group">
+              <label class="toggle-row">
+                <span>Если домена нет в списках zapret2 — добавить в TCP_Custom и перезапустить</span>
+                <input v-model="addToCustom" type="checkbox" :disabled="busyActive || active">
+              </label>
+              <p class="sweep-option-hint">
+                Автоматически добавит домен в <code>TCP_Custom.txt</code>, если он ещё не покрыт списками (исключения <code>netrogat</code>, режим Fallback и авто-hostlist не изменяются).
+              </p>
+            </div>
+          </template>
           <div class="field-full sweep-option-group">
             <label class="toggle-row" :class="{ 'is-disabled': quickProfile !== 2 }">
               <span class="toggle-title">
@@ -537,12 +639,12 @@ defineExpose({ refresh })
           <button
             type="button"
             class="primary"
-            :disabled="busyActive || active || (quickProfile !== 5 && !quickAddress.trim())"
+            :disabled="busyActive || active || ((quickProfile !== 5 || quickTarget === 'domain') && !quickAddress.trim())"
             :class="{ 'is-busy': busyButton === 'quick-start' }"
             @click="startQuickRun"
           >
             <Icon name="play" class="icon-sm" />
-            <span>Запустить быстрый подбор</span>
+            <span>{{ quickTarget === 'domain' ? 'Подобрать для домена' : 'Запустить быстрый подбор' }}</span>
           </button>
         </div>
       </template>
@@ -563,6 +665,9 @@ defineExpose({ refresh })
           </span>
           <span v-if="data && (data.available || active) && data.random_order" class="chip is-info">
             Случайный FIFO
+          </span>
+          <span v-if="data && (data.available || active) && data.domain_only" class="chip is-info">
+            Только домен
           </span>
           <span v-if="data" class="chip">
             {{ data.source === 'saved' ? 'Сохранённый отчёт' : data.source === 'live' ? 'Текущий отчёт' : 'Нет отчёта' }}
@@ -687,6 +792,19 @@ defineExpose({ refresh })
 .sweep-form { margin-top: 0.25rem; }
 .field-full { grid-column: 1 / -1; }
 .sweep-form textarea { min-height: 4.5rem; }
+.sweep-target-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin-bottom: 0.75rem;
+}
+.sweep-target-bar > span {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--ink-2);
+}
 .sweep-option-group {
   display: grid;
   gap: 0.35rem;

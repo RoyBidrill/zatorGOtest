@@ -1068,3 +1068,88 @@ func TestCoordinator_MediaAutoRefreshOnExpiredURL(t *testing.T) {
 		t.Fatalf("expected refreshed media check to succeed: %+v", gv)
 	}
 }
+
+func TestCoordinator_DomainOnlyAndProfile3Modes(t *testing.T) {
+	// 1. Валидация domain_only для P5 и P0.
+	e := newCoordEnv(t, fullScenario, nil)
+	if _, err := e.c.Run(context.Background(), Params{QuickProfile: 5, DomainOnly: true, QuickAddress: "youtube.com"}); err == nil {
+		t.Error("domain_only with QuickProfile=5 must be rejected")
+	}
+	if _, err := e.c.Run(context.Background(), Params{QuickProfile: 0, DomainOnly: true, QuickAddress: "api.x.com"}); err == nil {
+		t.Error("domain_only with QuickProfile=0 must be rejected")
+	}
+	if _, err := e.c.Run(context.Background(), Params{QuickProfile: 3, DomainOnly: true}); err == nil {
+		t.Error("domain_only without address must be rejected")
+	}
+
+	// 2. DomainOnly для P1 (YouTube) с StopOnFirst: ставит лок ТОЛЬКО на домен, не трогает профиль 1.
+	e1 := newCoordEnv(t, func(key string, s int) netcheck.TargetResult {
+		if key == "api.x.com" {
+			if s == 3 {
+				return resGood("0.5")
+			}
+			if s == 4 {
+				return resGood("0.1")
+			}
+			return resFail()
+		}
+		return fullScenario(key, s)
+	}, nil)
+	e1.setPrev()
+	e1.chk.keyFor["https://api.x.com/"] = "api.x.com"
+	rep, err := e1.c.Run(context.Background(), Params{
+		QuickProfile: 1,
+		QuickAddress: "api.x.com",
+		TLSPref:      netcheck.PrefBoth,
+		DomainOnly:   true,
+		StopOnFirst:  true,
+		AddToCustom:  true,
+	})
+	if err != nil {
+		t.Fatalf("DomainOnly P1 Run: %v", err)
+	}
+	if rep.State != StateDone || !rep.DomainOnly || !rep.StopOnFirst || !rep.AddToCustom {
+		t.Fatalf("unexpected report flags: %+v", rep)
+	}
+	if yt := worker(t, rep, WorkerYT); yt.Completed != 3 {
+		t.Errorf("StopOnFirst completed = %d, want 3", yt.Completed)
+	}
+	if got := e1.lock("1", "tls"); got != 9 {
+		t.Errorf("profile 1 lock modified by DomainOnly: got %s, want 9", got)
+	}
+	if got := e1.lock("api.x.com", "tls"); got != 3 {
+		t.Errorf("domain tls lock = %s, want 3", got)
+	}
+	if len(rep.Applied) != 1 || rep.Applied[0].Kind != "domain" || rep.Applied[0].Target != "api.x.com" || rep.Applied[0].Strategy != 3 {
+		t.Errorf("applied = %+v", rep.Applied)
+	}
+
+	// 3. Post-apply note попадает в live status, c.final и last-report.tsv.
+	e1.c.UpdatePostApplyNote(rep.Started, true, true, "Домен api.x.com добавлен в TCP_Custom.txt")
+	liveRep, err := e1.c.Report()
+	if err != nil || !liveRep.CustomAdded || !liveRep.Restarted || !strings.Contains(liveRep.Notice, "TCP_Custom.txt") {
+		t.Fatalf("Report after UpdatePostApplyNote = %+v (err=%v)", liveRep, err)
+	}
+	saved, ok := readSavedReport(filepath.Join(e1.archive, LastReportFile))
+	if !ok || !saved.DomainOnly || !saved.CustomAdded || !saved.Restarted || saved.Notice != liveRep.Notice {
+		t.Fatalf("saved report = %+v (ok=%v)", saved, ok)
+	}
+
+	// 4. !DomainOnly && QuickProfile == 3 (быстрый подбор профиля РKN): пишет ТОЛЬКО профиль 3, не домен.
+	e2 := newCoordEnv(t, fullScenario, nil)
+	rep3, err := e2.c.Run(context.Background(), Params{
+		QuickProfile: 3,
+		QuickAddress: "a.com",
+		TLSPref:      netcheck.PrefBoth,
+	})
+	if err != nil {
+		t.Fatalf("QuickProfile=3 Run: %v", err)
+	}
+	if rep3.State != StateDone {
+		t.Fatalf("state = %s", rep3.State)
+	}
+	if got := e2.lock("3", "tls"); got != 3 {
+		t.Errorf("profile 3 lock = %s, want 3", got)
+	}
+	e2.wantUnset("a.com", "tls")
+}

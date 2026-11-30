@@ -40,7 +40,7 @@ func TestDefaultProfiles(t *testing.T) {
 			t.Errorf("profile %d has empty metadata: %+v", p.ID, p)
 		}
 	}
-	if profiles[4].Label != "YouTube QUIC" || !reflect.DeepEqual(profiles[4].Protos, []string{"udp"}) {
+	if profiles[4].Label != "YouTube + RKN QUIC" || !reflect.DeepEqual(profiles[4].Protos, []string{"udp"}) {
 		t.Errorf("profile 5 = %+v", profiles[4])
 	}
 	if profiles[6].Label != "UDP Games" || !profiles[6].IsUDPGames {
@@ -92,8 +92,8 @@ func TestProfileHelpers(t *testing.T) {
 	if ValidProfile(0) || !ValidProfile(1) || !ValidProfile(5) || !ValidProfile(10) || ValidProfile(11) {
 		t.Error("ValidProfile wrong")
 	}
-	if p, ok := DefaultProfile(5); !ok || p.MaxStrategy != 32 || p.Label != "YouTube QUIC" {
-		t.Errorf("DefaultProfile(5) = %+v, %t; want YouTube QUIC profile", p, ok)
+	if p, ok := DefaultProfile(5); !ok || p.MaxStrategy != 32 || p.Label != "YouTube + RKN QUIC" {
+		t.Errorf("DefaultProfile(5) = %+v, %t; want YouTube + RKN QUIC profile", p, ok)
 	}
 	if _, ok := DefaultProfile(11); ok {
 		t.Error("DefaultProfile(11) must fail")

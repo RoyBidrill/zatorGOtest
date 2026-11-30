@@ -432,3 +432,46 @@ func TestConcurrentAdds(t *testing.T) {
 		t.Errorf("Count = %d, want %d", c, n)
 	}
 }
+
+func TestCustomUDPLocksLifecycle(t *testing.T) {
+	m, _ := newMgr(t)
+	if _, _, err := m.Add(KindCustom, "x.com"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := m.UDPStrategy("x.com"); err != nil || !st.IsAuto() {
+		t.Fatalf("initial UDPStrategy = %v, %v; want auto", st, err)
+	}
+	if err := m.Locks.SetLock(orchestra.ScopeDefault, "x.com", "udp", 12); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Locks.SetLock("mark:2", "x.com", "udp", 0); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := m.UDPStrategy("x.com"); err != nil || st != 12 {
+		t.Fatalf("UDPStrategy = %v, %v; want 12", st, err)
+	}
+	entries, err := m.ListWithStrategies(KindCustom)
+	if err != nil || len(entries) != 1 || entries[0].UDPStrategy != 12 || !entries[0].Strategy.IsAuto() {
+		t.Fatalf("ListWithStrategies = %+v, err=%v", entries, err)
+	}
+	if err := m.Rename(KindCustom, "x.com", "twitter.com"); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := m.UDPStrategy("twitter.com"); st != 12 {
+		t.Errorf("after rename default udp = %v, want 12", st)
+	}
+	if st, _ := m.Locks.GetLock("mark:2", "twitter.com", "udp"); !st.IsOff() {
+		t.Errorf("after rename mark:2 udp = %v, want 0", st)
+	}
+	if st, _ := m.Locks.GetLock(orchestra.ScopeDefault, "x.com", "udp"); !st.IsAuto() {
+		t.Errorf("old udp lock left = %v", st)
+	}
+	if ok, err := m.Remove(KindCustom, "twitter.com"); err != nil || !ok {
+		t.Fatalf("Remove = %v, %v", ok, err)
+	}
+	for _, sc := range []string{orchestra.ScopeDefault, "mark:2"} {
+		if st, _ := m.Locks.GetLock(sc, "twitter.com", "udp"); !st.IsAuto() {
+			t.Errorf("%s udp lock left after remove = %v", sc, st)
+		}
+	}
+}

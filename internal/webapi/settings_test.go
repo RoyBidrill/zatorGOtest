@@ -126,10 +126,15 @@ func TestSettingsToggles(t *testing.T) {
 	if !strings.Contains(e.zapretConfig(), "MODE_FILTER=autohostlist") {
 		t.Error("MODE_FILTER не обновлён")
 	}
-	// config.default синхронизируется.
+	// config.default не должен изменяться при изменении пользовательских настроек.
 	def, _ := os.ReadFile(filepath.Join(e.app.Paths.ConfigDir, "config.default"))
-	if !strings.Contains(string(def), "MODE_FILTER=autohostlist") {
-		t.Error("config.default не обновлён")
+	if strings.Contains(string(def), "MODE_FILTER=autohostlist") {
+		t.Error("config.default не должен изменяться через editConfigs")
+	}
+	resp, state := e.get("/cgi-bin/state.cgi")
+	wantStatus(t, resp, http.StatusOK)
+	if ver, _ := state["version"].(map[string]any); ver["config_update_pending"] == true {
+		t.Errorf("config_update_pending = true после editConfigs: %v", ver)
 	}
 
 	// wg, reasm, dns, udp_games
@@ -636,6 +641,86 @@ func TestSupersweepEndpoints(t *testing.T) {
 	wantStatus(t, resp, 400)
 	resp, _ = e.post("/api/settings", "setting", "supersweep", "value", "start", "random_order", "bad")
 	wantStatus(t, resp, 400)
+
+	// Быстрый подбор только для домена: значения по умолчанию и запрет для P5.
+	resp, out = e.post("/api/settings", "setting", "supersweep", "value", "start", "quick_profile", "3", "address", "api.x.com", "domain_only", "1")
+	wantOK(t, resp, out)
+	if !e.sweeper.params.DomainOnly || !e.sweeper.params.StopOnFirst || !e.sweeper.params.AddToCustom {
+		t.Errorf("domain_only defaults = %+v", e.sweeper.params)
+	}
+	_ = e.sweeper.Cancel()
+	resp, out = e.post("/api/settings", "setting", "supersweep", "value", "start", "quick_profile", "3", "address", "api.x.com", "domain_only", "1", "stop_on_first", "0", "add_to_custom", "0")
+	wantOK(t, resp, out)
+	if !e.sweeper.params.DomainOnly || e.sweeper.params.StopOnFirst || e.sweeper.params.AddToCustom {
+		t.Errorf("domain_only overrides = %+v", e.sweeper.params)
+	}
+	_ = e.sweeper.Cancel()
+	resp, _ = e.post("/api/settings", "setting", "supersweep", "value", "start", "quick_profile", "5", "address", "youtube.com", "domain_only", "1")
+	wantStatus(t, resp, 400)
+	resp, _ = e.post("/api/settings", "setting", "supersweep", "value", "start", "quick_profile", "3", "domain_only", "1")
+	wantStatus(t, resp, 400)
+	resp, _ = e.post("/api/settings", "setting", "supersweep", "value", "start", "quick_profile", "3", "address", "api.x.com", "domain_only", "bad")
+	wantStatus(t, resp, 400)
+}
+
+func TestSupersweepDomainRoutingPostApply(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	e.svc.running = true
+	repFor := func(dom string, add bool) sweep.Report {
+		return sweep.Report{
+			State:       sweep.StateDone,
+			DomainOnly:  true,
+			AddToCustom: add,
+			Applied:     []sweep.AppliedRow{{Kind: "domain", Target: dom, Strategy: 5}},
+		}
+	}
+
+	// 1. Новый домен не покрыт списками -> добавляется в TCP_Custom.txt и делается рестарт.
+	added, restarted, notice := e.srv.ensureDomainRouted(context.Background(), repFor("new.example.org", true))
+	if !added || !restarted || !strings.Contains(notice, "TCP_Custom.txt") || !strings.Contains(notice, "перезапущен") {
+		t.Fatalf("new domain routing = added:%v restarted:%v notice:%q", added, restarted, notice)
+	}
+	customData, err := os.ReadFile(filepath.Join(e.app.Paths.ExtraStratsDir, "TCP_Custom.txt"))
+	if err != nil || !strings.Contains(string(customData), "new.example.org") {
+		t.Fatalf("TCP_Custom.txt missing domain: %q err=%v", customData, err)
+	}
+
+	// 2. Повторный вызов видит домен уже в TCP_Custom.txt -> без добавления и рестарта.
+	added, restarted, notice = e.srv.ensureDomainRouted(context.Background(), repFor("sub.new.example.org", true))
+	if added || restarted || !strings.Contains(notice, "TCP_Custom.txt") {
+		t.Fatalf("already covered subdomain = added:%v restarted:%v notice:%q", added, restarted, notice)
+	}
+
+	// 3. Домен в netrogat.txt -> не добавляется.
+	_ = os.WriteFile(filepath.Join(e.app.Paths.ListsDir, "netrogat.txt"), []byte("excluded.org\n"), 0o644)
+	added, restarted, notice = e.srv.ensureDomainRouted(context.Background(), repFor("api.excluded.org", true))
+	if added || restarted || !strings.Contains(notice, "netrogat.txt") {
+		t.Fatalf("excluded domain = added:%v restarted:%v notice:%q", added, restarted, notice)
+	}
+
+	// 4. AddToCustom == false для непокрытого домена -> только notice.
+	added, restarted, notice = e.srv.ensureDomainRouted(context.Background(), repFor("manual.example.net", false))
+	if added || restarted || !strings.Contains(notice, "отсутствует в списках") {
+		t.Fatalf("add_to_custom=false = added:%v restarted:%v notice:%q", added, restarted, notice)
+	}
+
+	// 5. Fallback включён -> TCP_Custom.txt не трогаем.
+	resp, out := e.post("/cgi-bin/settings.cgi", "setting", "fallback_state", "value", "1")
+	wantOK(t, resp, out)
+	added, restarted, notice = e.srv.ensureDomainRouted(context.Background(), repFor("fb.example.net", true))
+	if added || restarted || !strings.Contains(notice, "Fallback") {
+		t.Fatalf("fallback enabled = added:%v restarted:%v notice:%q", added, restarted, notice)
+	}
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "fallback_state", "value", "0")
+	wantOK(t, resp, out)
+
+	// 6. Auto-hostlist включён -> TCP_Custom.txt не трогаем.
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "hostlist_state", "value", "1")
+	wantOK(t, resp, out)
+	added, restarted, notice = e.srv.ensureDomainRouted(context.Background(), repFor("auto.example.net", true))
+	if added || restarted || !strings.Contains(notice, "авто-hostlist") {
+		t.Fatalf("hostlist auto = added:%v restarted:%v notice:%q", added, restarted, notice)
+	}
 }
 
 func TestSettings160QuicBlobsH3CurlAndConntrack(t *testing.T) {
@@ -860,5 +945,69 @@ func TestFWTypeSwitchStopsPreviousFirewallBeforeSave(t *testing.T) {
 	}
 	if liveConfig(t, e).FWType() != "nftables" {
 		t.Fatalf("config_raw FWTYPE = %q, want nftables", liveConfig(t, e).FWType())
+	}
+}
+
+func TestVersionConfigUpdatePending(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	livePath := e.app.Paths.ZapretConfig
+	defPath := filepath.Join(e.app.Paths.ConfigDir, "config.default")
+	getPending := func() bool {
+		t.Helper()
+		resp, out := e.get("/cgi-bin/state.cgi")
+		wantStatus(t, resp, http.StatusOK)
+		ver := out["version"].(map[string]any)
+		v, _ := ver["config_update_pending"].(bool)
+		return v
+	}
+
+	baseTime := time.Date(2026, 11, 29, 16, 55, 29, 0, time.UTC)
+
+	// (a) Одинаковая секунда, но mtime шаблона позже на 200 мс -> false.
+	writeCfg := func(path, header string, mt time.Time) {
+		t.Helper()
+		content := header + "NFQWS2_OPT=\"\n--qnum=300\n\"\n"
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg(livePath, "# Last modified: 2026-11-29 16:55:29 UTC\n", baseTime.Add(100*time.Millisecond))
+	writeCfg(defPath, "# Last modified: 2026-11-29 16:55:29 UTC\n", baseTime.Add(300*time.Millisecond))
+	if getPending() {
+		t.Fatal("sub-second mtime difference should not mark template pending")
+	}
+
+	// (b) Одинаковый # Last modified: при более новом mtime шаблона (+10с) -> false.
+	writeCfg(livePath, "# Last modified: 2026-11-29 16:55:29 UTC\n", baseTime)
+	writeCfg(defPath, "# Last modified: 2026-11-29 16:55:29 UTC\n", baseTime.Add(10*time.Second))
+	if getPending() {
+		t.Fatal("same # Last modified header should not mark template pending")
+	}
+
+	// (c) Более новый # Last modified: + mtime шаблона позже (>1с) -> true.
+	writeCfg(livePath, "# Last modified: 2026-11-22 22:11:39 UTC\n", baseTime)
+	writeCfg(defPath, "# Last modified: 2026-11-29 16:55:29 UTC\n", baseTime.Add(5*time.Second))
+	if !getPending() {
+		t.Fatal("newer template header and mtime should mark template pending")
+	}
+
+	// (d) Сохранение postConfigRaw после (c) (обновили живой конфиг, даже без нового заголовка? С заголовком или без: если без заголовка и mtime новее -> false).
+	// Ставим время шаблона в прошлое относительно "сейчас", как при реальной правке через UI.
+	past := time.Now().UTC().Add(-10 * time.Second).Truncate(time.Second)
+	writeCfg(defPath, "# Last modified: 2026-11-29 16:55:29 UTC\n", past)
+	resp, out := e.post("/cgi-bin/settings.cgi", "setting", "config_raw", "value", "# custom\nNFQWS2_OPT=\"\n--qnum=300\n\"\n")
+	wantOK(t, resp, out)
+	if getPending() {
+		t.Fatal("postConfigRaw should clear config_update_pending when live mtime is newer")
+	}
+
+	// (e) Без заголовков и mtime шаблона позже (>1с) -> true.
+	writeCfg(livePath, "", baseTime)
+	writeCfg(defPath, "", baseTime.Add(5*time.Second))
+	if !getPending() {
+		t.Fatal("missing headers with newer template mtime should mark template pending")
 	}
 }

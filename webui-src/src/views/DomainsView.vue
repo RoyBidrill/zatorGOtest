@@ -24,13 +24,14 @@ const searchInput = ref('')
 const searchTerm = ref('')
 const page = ref(1)
 const strategyDraft = ref<Record<string, string>>({})
+const udpDraft = ref<Record<string, string>>({})
 const renaming = ref('')
 const renameValue = ref('')
 let searchTimer: number | undefined
 
 const labels: Record<DomainListName, string> = {
   netrogat: 'Исключения',
-  custom_rkn: 'TCP Custom',
+  custom_rkn: 'Свои домены',
   substring: 'Подстроки RKN',
   netrogat_substring: 'Искл. подстрок',
   googlevideo: 'Googlevideo',
@@ -46,7 +47,13 @@ const meta = computed(() => DOMAIN_META[active.value])
 const hostlistAuto = computed(() => !!modeSettings.hostlist?.auto)
 const autoLocked = computed(() => hostlistAuto.value && (active.value === 'custom_rkn' || active.value === 'substring'))
 const scopeOptions = computed(() => scopes.value.scopes || ['default'])
+const maxTlsStrategy = computed(() => list.value?.max_strategy || 0)
+const maxUdpStrategy = computed(() => list.value?.max_udp_strategy || 32)
 const autoLocksEnabled = computed(() => list.value?.auto_locks_enabled !== false)
+
+function tlsLocked(item: DomainItem): boolean {
+  return item.strategy != null && item.strategy > 0
+}
 const popLockByKey = computed(() => {
   const map = new Map<string, GooglevideoAutoLock>()
   const locks = list.value?.auto_locks || []
@@ -105,18 +112,28 @@ watch(scope, () => {
 watch(list, (payload) => {
   if (!payload?.items) return
   const next: Record<string, string> = { ...strategyDraft.value }
+  const nextUdp: Record<string, string> = { ...udpDraft.value }
   const alive = new Set(payload.items.map((i) => i.value))
   for (const key of Object.keys(next)) {
     if (!alive.has(key)) delete next[key]
   }
+  for (const key of Object.keys(nextUdp)) {
+    if (!alive.has(key)) delete nextUdp[key]
+  }
   for (const item of payload.items) {
-    if (next[item.value] === undefined) {
-      next[item.value] = item.strategy != null ? String(item.strategy) : ''
-    } else if (!String(next[item.value] ?? '').trim() && item.strategy != null) {
-      next[item.value] = String(item.strategy)
+    const tlsStr = tlsLocked(item) ? String(item.strategy) : ''
+    if (next[item.value] === undefined || (!String(next[item.value] ?? '').trim() && tlsStr)) {
+      next[item.value] = tlsStr
+    } else if (!tlsStr && next[item.value] === '0') {
+      next[item.value] = ''
+    }
+    const udpStr = item.udp_strategy != null ? String(item.udp_strategy) : ''
+    if (nextUdp[item.value] === undefined || (!String(nextUdp[item.value] ?? '').trim() && udpStr !== '')) {
+      nextUdp[item.value] = udpStr
     }
   }
   strategyDraft.value = next
+  udpDraft.value = nextUdp
 }, { deep: true, immediate: true })
 
 function listCount(name: DomainListName): number {
@@ -150,9 +167,35 @@ function changeScope(v: string) {
 }
 
 function strategyDirty(item: DomainItem): boolean {
-  const cur = item.strategy != null ? String(item.strategy) : ''
+  const cur = tlsLocked(item) ? String(item.strategy) : ''
   const raw = String(strategyDraft.value[item.value] ?? '').trim()
   return raw !== cur
+}
+
+function udpDirty(item: DomainItem): boolean {
+  const cur = item.udp_strategy != null ? String(item.udp_strategy) : ''
+  const raw = String(udpDraft.value[item.value] ?? '').trim()
+  return raw !== cur
+}
+
+function resetTlsDraft(item: DomainItem) {
+  strategyDraft.value[item.value] = tlsLocked(item) ? String(item.strategy) : ''
+}
+
+function resetUdpDraft(item: DomainItem) {
+  udpDraft.value[item.value] = item.udp_strategy != null ? String(item.udp_strategy) : ''
+}
+
+function sweepDomain(domain: string) {
+  void router.push({
+    path: '/sweep',
+    query: {
+      mode: 'quick',
+      domain_only: '1',
+      profile: '3',
+      domain,
+    },
+  })
 }
 
 function beginRename(domain: string) {
@@ -206,6 +249,7 @@ async function remove(domain: string) {
     await withBusy('domain-rm', async () => {
       const res = await domains.remove(active.value, domain, scope.value)
       delete strategyDraft.value[domain]
+      delete udpDraft.value[domain]
       await refreshDomainList(active.value)
       const warn = String((res as { warning?: string }).warning || '')
       if (warn) showToast(warn, 'warning')
@@ -253,6 +297,10 @@ async function setStrategy(domain: string) {
     showToast('Некорректный номер стратегии', 'error')
     return
   }
+  if (raw && raw !== '0' && maxTlsStrategy.value > 0 && Number(raw) > maxTlsStrategy.value) {
+    showToast(`TLS-стратегия должна быть от 1 до ${maxTlsStrategy.value}`, 'error')
+    return
+  }
   try {
     await withBusy(`domain-st-${domain}`, async () => {
       if (!raw || raw === '0') {
@@ -283,6 +331,46 @@ async function clearStrategy(domain: string) {
   }
 }
 
+async function setUdpStrategy(domain: string) {
+  const raw = String(udpDraft.value[domain] ?? '').trim()
+  if (raw && (!/^\d+$/.test(raw) || Number(raw) < 0 || Number(raw) > maxUdpStrategy.value)) {
+    showToast(`QUIC-стратегия должна быть от 0 до ${maxUdpStrategy.value}`, 'error')
+    return
+  }
+  try {
+    await withBusy(`domain-udp-${domain}`, async () => {
+      if (!raw) {
+        await domains.clear_strategy(domain, scope.value, 'udp')
+        udpDraft.value[domain] = ''
+      } else {
+        await domains.set_strategy(domain, raw, scope.value, 'udp')
+        udpDraft.value[domain] = raw
+      }
+      await refreshDomainList(active.value)
+      showToast(!raw
+        ? `QUIC-стратегия снята с ${domain}`
+        : raw === '0'
+          ? `QUIC-desync отключён для ${domain} (#0)`
+          : `QUIC-стратегия #${raw} для ${domain}`)
+    })
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  }
+}
+
+async function clearUdpStrategy(domain: string) {
+  try {
+    await withBusy(`domain-udp-clear-${domain}`, async () => {
+      await domains.clear_strategy(domain, scope.value, 'udp')
+      udpDraft.value[domain] = ''
+      await refreshDomainList(active.value)
+      showToast(`QUIC-стратегия снята с ${domain}`)
+    })
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  }
+}
+
 async function clearAll() {
   if (autoLocked.value) return
   const ok = await confirmDialog({
@@ -298,6 +386,7 @@ async function clearAll() {
     await withBusy('domain-clear', async () => {
       const res = await domains.clear(active.value, scope.value)
       strategyDraft.value = {}
+      udpDraft.value = {}
       await refreshDomainList(active.value)
       const warn = String((res as { warning?: string }).warning || '')
       showToast(warn || 'Список очищен', warn ? 'warning' : undefined)
@@ -383,7 +472,7 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
       <div>
         <span class="eyebrow">Списки трафика</span>
         <h1>Домены и списки</h1>
-        <p>Исключения, собственные правила RKN, подстроки и автоматически собранные узлы Googlevideo.</p>
+        <p>Исключения, персональные стратегии доменов (TLS и QUIC), подстроки и автоматически собранные узлы Googlevideo.</p>
       </div>
       <div class="actions">
         <label v-if="scopes.enabled" class="field scope-picker">
@@ -617,135 +706,297 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
         <p>По вашему поисковому запросу записей нет.</p>
       </div>
 
-      <div v-else class="list-stack">
-        <article v-for="item in visibleItems" :key="item.value" class="list-row dom-row">
-          <div class="dom-top">
-            <div class="dom-main">
-              <div v-if="renaming === item.value" class="rename-inline">
-                <input
-                  v-model="renameValue"
-                  :disabled="busyActive"
-                  aria-label="Новое имя записи"
-                  @keydown.enter.prevent="rename(item.value)"
-                  @keydown.esc.prevent="renaming = ''"
-                >
-                <button
-                  type="button"
-                  class="primary compact-btn"
-                  :disabled="busyActive || !renameValue.trim()"
-                  @click="rename(item.value)"
-                >
-                  Сохранить
-                </button>
-                <button type="button" class="ghost compact-btn" :disabled="busyActive" @click="renaming = ''">Отмена</button>
+      <template v-else>
+        <div v-if="active === 'custom_rkn'" class="dom-table-head" aria-hidden="true">
+          <span>Домен</span>
+          <span :title="maxTlsStrategy ? `Диапазон TLS-стратегий профиля P3: 1..${maxTlsStrategy}` : 'Персональная TLS-стратегия (профиль P3)'">
+            TLS (P3)<template v-if="maxTlsStrategy"> · 1..{{ maxTlsStrategy }}</template>
+          </span>
+          <span :title="`Диапазон QUIC/UDP (P5): 1..${maxUdpStrategy}, 0 — отключить`">
+            QUIC / UDP (P5) · 0 = выкл
+          </span>
+          <span class="dom-head-actions">Действия</span>
+        </div>
+
+        <div class="list-stack">
+          <article
+            v-for="item in visibleItems"
+            :key="item.value"
+            class="list-row dom-row"
+            :class="{ 'is-custom': active === 'custom_rkn', 'is-renaming': renaming === item.value }"
+          >
+            <div v-if="active === 'custom_rkn'" class="dom-custom-grid">
+              <div class="dom-cell-name">
+                <div v-if="renaming === item.value" class="rename-inline">
+                  <input
+                    v-model="renameValue"
+                    :disabled="busyActive"
+                    aria-label="Новое имя записи"
+                    @keydown.enter.prevent="rename(item.value)"
+                    @keydown.esc.prevent="renaming = ''"
+                  >
+                  <button
+                    type="button"
+                    class="primary compact-btn"
+                    :disabled="busyActive || !renameValue.trim()"
+                    @click="rename(item.value)"
+                  >
+                    Сохранить
+                  </button>
+                  <button type="button" class="ghost compact-btn" :disabled="busyActive" @click="renaming = ''">Отмена</button>
+                </div>
+                <code v-else class="mono dom-name" :title="item.value">{{ item.value }}</code>
               </div>
-              <template v-else>
-                <code class="mono dom-name">{{ item.value }}</code>
-                <span v-if="active === 'custom_rkn'" class="chip mono" :class="{ on: item.strategy != null }">
-                  {{ item.strategy != null ? `#${item.strategy}` : 'авто' }}
-                </span>
-                <span v-if="isGooglevideo && item.ip" class="dom-ip mono">{{ item.ip }}</span>
-                <span v-if="isGooglevideo && item.source" class="chip">{{ item.source }}</span>
-                <span
-                  v-if="isGooglevideo && rowPopLock(item.value)"
-                  class="chip mono"
-                  :class="{ on: autoLocksEnabled && rowPopLock(item.value)!.source !== 'seed' }"
-                  :title="`POP ${rowPopLock(item.value)!.host}: #${rowPopLock(item.value)!.strategy} (${rowPopLock(item.value)!.source === 'seed' ? 'seed' : 'learned'})${autoLocksEnabled ? '' : ' (выкл)'}`"
+
+              <div class="dom-cell-proto">
+                <div
+                  class="proto-control"
+                  :class="{
+                    'is-locked': tlsLocked(item) && !strategyDirty(item),
+                    'is-dirty': strategyDirty(item),
+                  }"
                 >
-                  POP #{{ rowPopLock(item.value)!.strategy }}
-                </span>
-              </template>
+                  <span
+                    class="proto-badge mono"
+                    :title="tlsLocked(item) ? `TLS зафиксирована (#${item.strategy})` : 'TLS: авто (по профилю P3)'"
+                  >
+                    TLS
+                  </span>
+                  <input
+                    class="proto-num-input mono"
+                    :value="strategyDraft[item.value] ?? ''"
+                    type="number"
+                    min="1"
+                    :max="maxTlsStrategy || undefined"
+                    placeholder="авто"
+                    :disabled="busyActive"
+                    aria-label="TLS-стратегия для домена"
+                    :title="maxTlsStrategy ? `TLS-стратегия (1..${maxTlsStrategy}, пусто: авто)` : 'TLS-стратегия (пусто: авто)'"
+                    @input="strategyDraft[item.value] = ($event.target as HTMLInputElement).value"
+                    @keydown.enter.prevent="setStrategy(item.value)"
+                    @keydown.esc.prevent="resetTlsDraft(item)"
+                  >
+                  <div class="proto-slot">
+                    <button
+                      v-if="strategyDirty(item)"
+                      type="button"
+                      class="proto-act is-apply"
+                      title="Зафиксировать TLS-стратегию (Enter)"
+                      aria-label="Зафиксировать TLS-стратегию"
+                      :disabled="busyActive"
+                      :class="{ 'is-busy': busyButton === `domain-st-${item.value}` }"
+                      @click="setStrategy(item.value)"
+                    >
+                      <Icon name="check" class="icon-sm" />
+                    </button>
+                    <button
+                      v-else-if="tlsLocked(item)"
+                      type="button"
+                      class="proto-act is-clear"
+                      title="Сбросить TLS-стратегию в авто"
+                      aria-label="Сбросить TLS-стратегию"
+                      :disabled="busyActive"
+                      :class="{ 'is-busy': busyButton === `domain-st-clear-${item.value}` }"
+                      @click="clearStrategy(item.value)"
+                    >
+                      <Icon name="cross" class="icon-sm" />
+                    </button>
+                    <span v-else class="proto-slot-empty" aria-hidden="true" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="dom-cell-proto">
+                <div
+                  class="proto-control"
+                  :class="{
+                    'is-locked': item.udp_strategy != null && item.udp_strategy > 0 && !udpDirty(item),
+                    'is-off': item.udp_strategy === 0 && !udpDirty(item),
+                    'is-dirty': udpDirty(item),
+                  }"
+                >
+                  <span
+                    class="proto-badge mono"
+                    :title="item.udp_strategy === 0 ? 'QUIC-desync отключён (0)' : item.udp_strategy != null ? `QUIC зафиксирована (#${item.udp_strategy})` : 'QUIC: авто (по профилю P5)'"
+                  >
+                    QUIC
+                  </span>
+                  <input
+                    class="proto-num-input mono"
+                    :value="udpDraft[item.value] ?? ''"
+                    type="number"
+                    min="0"
+                    :max="maxUdpStrategy"
+                    placeholder="авто"
+                    :disabled="busyActive"
+                    aria-label="QUIC/UDP-стратегия для домена (0 — отключить)"
+                    :title="`QUIC/UDP-стратегия (1..${maxUdpStrategy}, 0: отключить desync, пусто: авто)`"
+                    @input="udpDraft[item.value] = ($event.target as HTMLInputElement).value"
+                    @keydown.enter.prevent="setUdpStrategy(item.value)"
+                    @keydown.esc.prevent="resetUdpDraft(item)"
+                  >
+                  <div class="proto-slot">
+                    <button
+                      v-if="udpDirty(item)"
+                      type="button"
+                      class="proto-act is-apply"
+                      title="Зафиксировать QUIC-стратегию (Enter)"
+                      aria-label="Зафиксировать QUIC-стратегию"
+                      :disabled="busyActive"
+                      :class="{ 'is-busy': busyButton === `domain-udp-${item.value}` }"
+                      @click="setUdpStrategy(item.value)"
+                    >
+                      <Icon name="check" class="icon-sm" />
+                    </button>
+                    <button
+                      v-else-if="item.udp_strategy != null"
+                      type="button"
+                      class="proto-act is-clear"
+                      title="Сбросить QUIC-стратегию в авто"
+                      aria-label="Сбросить QUIC-стратегию"
+                      :disabled="busyActive"
+                      :class="{ 'is-busy': busyButton === `domain-udp-clear-${item.value}` }"
+                      @click="clearUdpStrategy(item.value)"
+                    >
+                      <Icon name="cross" class="icon-sm" />
+                    </button>
+                    <span v-else class="proto-slot-empty" aria-hidden="true" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="dom-cell-actions">
+                <div class="dom-work-actions">
+                  <button
+                    type="button"
+                    class="compact-btn sweep-btn"
+                    title="Быстрый подбор персональной TLS-стратегии для домена"
+                    :disabled="busyActive"
+                    @click="sweepDomain(item.value)"
+                  >
+                    <Icon name="sweep" class="icon-sm" />
+                    <span>Подобрать</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost compact-btn"
+                    title="Проверить доступность домена по HTTPS"
+                    :disabled="busyActive"
+                    :class="{ 'is-busy': busyButton === `domain-check-${item.value}` }"
+                    @click="checkDomain(item.value)"
+                  >
+                    Проверить
+                  </button>
+                </div>
+                <span v-if="!autoLocked" class="dom-actions-sep" aria-hidden="true" />
+                <div v-if="!autoLocked" class="dom-meta-actions">
+                  <button
+                    v-if="renaming !== item.value"
+                    type="button"
+                    class="ghost icon-btn dom-subtle-icon"
+                    aria-label="Переименовать"
+                    title="Переименовать"
+                    :disabled="busyActive"
+                    @click="beginRename(item.value)"
+                  >
+                    <Icon name="pencil" class="icon-sm" />
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost danger icon-btn dom-subtle-icon"
+                    aria-label="Удалить"
+                    title="Удалить"
+                    :disabled="busyActive"
+                    @click="remove(item.value)"
+                  >
+                    <Icon name="trash" class="icon-sm" />
+                  </button>
+                </div>
+              </div>
             </div>
 
-            <div class="dom-actions">
-              <template v-if="active === 'custom_rkn'">
-                <input
-                  class="dom-strat-input mono"
-                  :value="strategyDraft[item.value] ?? ''"
-                  type="number"
-                  min="0"
-                  placeholder="№"
-                  :disabled="busyActive"
-                  aria-label="Номер стратегии для домена"
-                  @input="strategyDraft[item.value] = ($event.target as HTMLInputElement).value"
-                  @keydown.enter.prevent="setStrategy(item.value)"
-                >
+            <div v-else class="dom-top">
+              <div class="dom-main">
+                <div v-if="renaming === item.value" class="rename-inline">
+                  <input
+                    v-model="renameValue"
+                    :disabled="busyActive"
+                    aria-label="Новое имя записи"
+                    @keydown.enter.prevent="rename(item.value)"
+                    @keydown.esc.prevent="renaming = ''"
+                  >
+                  <button
+                    type="button"
+                    class="primary compact-btn"
+                    :disabled="busyActive || !renameValue.trim()"
+                    @click="rename(item.value)"
+                  >
+                    Сохранить
+                  </button>
+                  <button type="button" class="ghost compact-btn" :disabled="busyActive" @click="renaming = ''">Отмена</button>
+                </div>
+                <template v-else>
+                  <code class="mono dom-name">{{ item.value }}</code>
+                  <span v-if="isGooglevideo && item.ip" class="dom-ip mono">{{ item.ip }}</span>
+                  <span v-if="isGooglevideo && item.source" class="chip">{{ item.source }}</span>
+                  <span
+                    v-if="isGooglevideo && rowPopLock(item.value)"
+                    class="chip mono"
+                    :class="{ on: autoLocksEnabled && rowPopLock(item.value)!.source !== 'seed' }"
+                    :title="`POP ${rowPopLock(item.value)!.host}: #${rowPopLock(item.value)!.strategy} (${rowPopLock(item.value)!.source === 'seed' ? 'seed' : 'learned'})${autoLocksEnabled ? '' : ' (выкл)'}`"
+                  >
+                    POP #{{ rowPopLock(item.value)!.strategy }}
+                  </span>
+                </template>
+              </div>
+
+              <div class="dom-actions">
                 <button
-                  type="button"
-                  class="compact-btn"
-                  :class="[strategyDirty(item) ? 'primary' : 'ghost', { 'is-busy': busyButton === `domain-st-${item.value}` }]"
-                  :disabled="busyActive || !strategyDirty(item)"
-                  @click="setStrategy(item.value)"
-                >
-                  Лок
-                </button>
-                <button
-                  v-if="item.strategy != null"
+                  v-if="renaming !== item.value && !autoLocked && !isGooglevideo"
                   type="button"
                   class="ghost icon-btn"
-                  aria-label="Снять стратегию"
-                  title="Снять стратегию"
+                  aria-label="Переименовать"
+                  title="Переименовать"
                   :disabled="busyActive"
-                  :class="{ 'is-busy': busyButton === `domain-st-clear-${item.value}` }"
-                  @click="clearStrategy(item.value)"
+                  @click="beginRename(item.value)"
+                >
+                  <Icon name="pencil" class="icon-sm" />
+                </button>
+                <button
+                  v-if="isGooglevideo && rowPopLock(item.value)"
+                  type="button"
+                  class="ghost icon-btn"
+                  :aria-label="`Снять POP-автолок ${rowPopLock(item.value)!.host}`"
+                  :title="`Снять POP-автолок ${rowPopLock(item.value)!.host} (#${rowPopLock(item.value)!.strategy})`"
+                  :disabled="busyActive"
+                  :class="{ 'is-busy': busyButton === `pop-rm-${rowPopLock(item.value)!.host}:${rowPopLock(item.value)!.scope || 'default'}` }"
+                  @click="removeAutoLock(rowPopLock(item.value)!)"
                 >
                   <Icon name="cross" class="icon-sm" />
                 </button>
                 <button
+                  v-if="!autoLocked"
                   type="button"
-                  class="ghost compact-btn"
+                  class="ghost danger icon-btn"
+                  aria-label="Удалить"
+                  title="Удалить"
                   :disabled="busyActive"
-                  :class="{ 'is-busy': busyButton === `domain-check-${item.value}` }"
-                  @click="checkDomain(item.value)"
+                  @click="remove(item.value)"
                 >
-                  Проверить
+                  <Icon name="trash" class="icon-sm" />
                 </button>
-              </template>
-              <button
-                v-if="renaming !== item.value && !autoLocked && !isGooglevideo"
-                type="button"
-                class="ghost icon-btn"
-                aria-label="Переименовать"
-                title="Переименовать"
-                :disabled="busyActive"
-                @click="beginRename(item.value)"
-              >
-                <Icon name="pencil" class="icon-sm" />
-              </button>
-              <button
-                v-if="isGooglevideo && rowPopLock(item.value)"
-                type="button"
-                class="ghost icon-btn"
-                :aria-label="`Снять POP-автолок ${rowPopLock(item.value)!.host}`"
-                :title="`Снять POP-автолок ${rowPopLock(item.value)!.host} (#${rowPopLock(item.value)!.strategy})`"
-                :disabled="busyActive"
-                :class="{ 'is-busy': busyButton === `pop-rm-${rowPopLock(item.value)!.host}:${rowPopLock(item.value)!.scope || 'default'}` }"
-                @click="removeAutoLock(rowPopLock(item.value)!)"
-              >
-                <Icon name="cross" class="icon-sm" />
-              </button>
-              <button
-                v-if="!autoLocked"
-                type="button"
-                class="ghost danger icon-btn"
-                aria-label="Удалить"
-                title="Удалить"
-                :disabled="busyActive"
-                @click="remove(item.value)"
-              >
-                <Icon name="trash" class="icon-sm" />
-              </button>
+              </div>
             </div>
-          </div>
 
-          <div v-if="checkSummary(item.value)" class="dom-check">
-            <span :class="checkSummary(item.value)!.verdict === 'ok' ? 'ok' : checkSummary(item.value)!.verdict === 'warn' ? 'warn' : 'bad'">
-              {{ checkSummary(item.value)!.text }}
-            </span>
-            <button type="button" class="ghost compact-btn" @click="delete domainChecks[item.value]">Скрыть</button>
-          </div>
-        </article>
-      </div>
+            <div v-if="checkSummary(item.value)" class="dom-check">
+              <span :class="checkSummary(item.value)!.verdict === 'ok' ? 'ok' : checkSummary(item.value)!.verdict === 'warn' ? 'warn' : 'bad'">
+                {{ checkSummary(item.value)!.text }}
+              </span>
+              <button type="button" class="ghost compact-btn" @click="delete domainChecks[item.value]">Скрыть</button>
+            </div>
+          </article>
+        </div>
+      </template>
 
       <div v-if="filteredItems.length > pageSize" class="pager" aria-live="polite">
         <button type="button" class="ghost compact-btn" :disabled="page <= 1" @click="page--">
@@ -856,7 +1107,216 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
 }
 .import-drawer textarea { min-height: 5.5rem; }
 
-.dom-row { padding: 0.55rem 0.8rem; }
+.dom-table-head,
+.dom-custom-grid {
+  display: grid;
+  grid-template-columns: minmax(11rem, 1.35fr) 9.2rem 9.2rem auto;
+  align-items: center;
+  gap: 0.65rem 0.85rem;
+}
+.dom-table-head {
+  padding: 0.15rem 0.85rem 0.4rem;
+  font-size: 0.7rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.dom-head-actions { text-align: right; }
+
+.dom-row {
+  padding: 0.55rem 0.85rem;
+  transition: border-color 160ms var(--ease), background-color 160ms var(--ease);
+}
+.dom-row.is-custom:hover {
+  background: var(--surface-hover);
+}
+.dom-row.is-renaming .dom-custom-grid {
+  grid-template-columns: minmax(14rem, 1.5fr) 9.2rem 9.2rem auto;
+}
+
+.dom-cell-name {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.dom-cell-proto {
+  display: flex;
+  align-items: center;
+}
+.dom-cell-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.35rem;
+}
+.dom-work-actions,
+.dom-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.dom-actions-sep {
+  width: 1px;
+  height: 1.25rem;
+  margin: 0 0.1rem;
+  background: var(--line);
+}
+
+.proto-control {
+  display: inline-grid;
+  grid-template-columns: 3.15rem 3.6rem 2rem;
+  align-items: stretch;
+  height: 2rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+.proto-control:hover:not(:focus-within) {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line-strong));
+}
+.proto-control:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+.proto-control.is-locked {
+  border-color: color-mix(in srgb, var(--ok) 42%, var(--line));
+}
+.proto-control.is-off {
+  border-color: color-mix(in srgb, var(--warn) 48%, var(--line));
+}
+.proto-control.is-dirty {
+  border-color: var(--accent);
+}
+
+.proto-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  background: var(--surface-2);
+  border-right: 1px solid var(--line);
+  user-select: none;
+}
+.proto-control.is-locked .proto-badge {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-right-color: color-mix(in srgb, var(--ok) 25%, var(--line));
+}
+.proto-control.is-off .proto-badge {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-right-color: color-mix(in srgb, var(--warn) 28%, var(--line));
+}
+.proto-control.is-dirty .proto-badge {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-right-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+}
+
+.proto-control input.proto-num-input[type="number"] {
+  width: 3.6rem;
+  min-width: 3.6rem;
+  min-height: 0;
+  height: 100%;
+  padding: 0.15rem 0.25rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  text-align: center;
+  font-size: 0.83rem;
+  font-weight: 600;
+  color: var(--ink);
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.proto-control input.proto-num-input[type="number"]::-webkit-inner-spin-button,
+.proto-control input.proto-num-input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.proto-control input.proto-num-input[type="number"]:hover:not(:disabled),
+.proto-control input.proto-num-input[type="number"]:focus-visible {
+  border: 0;
+  box-shadow: none;
+}
+.proto-control input.proto-num-input[type="number"]::placeholder {
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--muted);
+  opacity: 0.82;
+}
+.proto-control.is-off input.proto-num-input[type="number"] {
+  color: var(--warn);
+}
+
+.proto-slot {
+  display: flex;
+  align-items: stretch;
+  width: 2rem;
+}
+.proto-slot-empty {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-left: 1px solid color-mix(in srgb, var(--line) 45%, transparent);
+}
+.proto-slot button.proto-act {
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.proto-slot button.proto-act.is-apply {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-left-color: transparent;
+}
+.proto-slot button.proto-act.is-apply:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: transparent;
+}
+.proto-slot button.proto-act.is-clear {
+  color: var(--muted);
+}
+.proto-slot button.proto-act.is-clear:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+  border-color: var(--line);
+}
+
+.dom-cell-actions button.sweep-btn {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  font-weight: 600;
+}
+.dom-cell-actions button.sweep-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.dom-subtle-icon {
+  opacity: 0.7;
+  transition: opacity 140ms var(--ease);
+}
+.dom-row:hover .dom-subtle-icon,
+.dom-subtle-icon:focus-visible {
+  opacity: 1;
+}
+
 .dom-top {
   display: flex;
   flex-wrap: wrap;
@@ -874,17 +1334,10 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
 }
 .dom-name { font-size: 0.86rem; overflow-wrap: anywhere; }
 .dom-ip { color: var(--muted); font-size: 0.78rem; }
-.rename-inline { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; flex: 1; }
+.rename-inline { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; flex: 1; min-width: 0; }
 .rename-inline input { max-width: 18rem; min-height: 1.9rem; padding: 0.28rem 0.55rem; }
 
-.dom-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
-.dom-strat-input {
-  width: 4.3rem;
-  min-height: 1.9rem;
-  padding: 0.25rem 0.45rem;
-  text-align: center;
-  font-size: 0.82rem;
-}
+.dom-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
 
 .dom-check {
   display: flex;
@@ -906,8 +1359,25 @@ function checkSummary(domain: string): { verdict: string; text: string } | null 
   font-size: 0.82rem;
 }
 
+@media (max-width: 980px) {
+  .dom-table-head { display: none; }
+  .dom-custom-grid,
+  .dom-row.is-renaming .dom-custom-grid {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem 0.65rem;
+  }
+  .dom-cell-name { flex: 1 1 100%; }
+  .dom-cell-actions { flex: 1 1 auto; justify-content: flex-end; }
+}
+
 @media (max-width: 780px) {
   .toolbar-grid { grid-template-columns: 1fr; }
   .gv-help-row { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 560px) {
+  .dom-cell-actions { width: 100%; justify-content: space-between; }
 }
 </style>

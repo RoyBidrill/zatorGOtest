@@ -146,7 +146,8 @@ local function m_flush(now)
         tostring(rec.strategy or 0), "\t",
         rec.action or "desync", "\t",
         rec.event or "ok", "\t",
-        tostring(rec.count or 1), "\n")
+        tostring(rec.count or 1), "\t",
+        rec.source or "", "\n")
     end
   end
 
@@ -192,7 +193,7 @@ function z2r_metrics_set_str(key, val)
   pcall(m_set_str_impl, key, val)
 end
 
-local function m_domain_impl(desync, host, profile, proto, strategy, action, event)
+local function m_domain_impl(desync, host, profile, proto, strategy, action, event, source)
   local now = os.time() or 0
   if not m_poll_impl(now) then return end
 
@@ -202,6 +203,7 @@ local function m_domain_impl(desync, host, profile, proto, strategy, action, eve
   if act == "" then act = "desync" end
   local evt = m_sanitize_tok(event, 24)
   if evt == "" then evt = "ok" end
+  local src = m_sanitize_tok(source, 16)
 
   local m = Z2R_METRICS
   local track_state = desync and desync.track and desync.track.lua_state
@@ -244,7 +246,8 @@ local function m_domain_impl(desync, host, profile, proto, strategy, action, eve
 
   local prev = m.ring_count > 0 and m.ring[m.ring_head] or nil
   if prev and prev.host == clean_host and prev.profile == pnum and prev.proto == pr_str
-      and prev.strategy == strat and prev.action == act and prev.event == evt then
+      and prev.strategy == strat and prev.action == act and prev.event == evt
+      and (prev.source or "") == src then
     prev.count = (prev.count or 1) + 1
     prev.ts = now
     if desync and desync.track then
@@ -270,6 +273,7 @@ local function m_domain_impl(desync, host, profile, proto, strategy, action, eve
   rec.action = act
   rec.event = evt
   rec.count = 1
+  rec.source = src
 
   m.ring_head = idx
   if m.ring_count < Z2R_M_RING_MAX then
@@ -285,8 +289,8 @@ local function m_domain_impl(desync, host, profile, proto, strategy, action, eve
   m_flush(now)
 end
 
-function z2r_metrics_domain(desync, host, profile, proto, strategy, action, event)
-  pcall(m_domain_impl, desync, host, profile, proto, strategy, action, event)
+function z2r_metrics_domain(desync, host, profile, proto, strategy, action, event, source)
+  pcall(m_domain_impl, desync, host, profile, proto, strategy, action, event, source)
 end
 
 pcall(m_poll_impl, os.time() or 0)

@@ -588,7 +588,7 @@ func menuSweep(r *bufio.Reader, out, errw io.Writer) int {
 		if e != nil {
 			return 0
 		}
-		incQ, _ := menuConfirm(r, out, "Включить подбор Профиля 5 (YouTube QUIC HTTP/3, живой режим)?")
+		incQ, _ := menuConfirm(r, out, "Включить подбор Профиля 5 (YouTube + RKN QUIC HTTP/3, живой режим)?")
 		vals := map[string]string{"tls_pref": pref, "domain": domains}
 		wsChoice, _ := menuRead(r, out, "Использовать WSSIZE для Профиля 2 (1 — да, 0 — нет, Enter — из config): ")
 		if wsChoice == "1" || wsChoice == "0" {
@@ -617,7 +617,7 @@ func menuSweep(r *bufio.Reader, out, errw io.Writer) int {
 		fmt.Fprintf(out, "%s · scope %s\n\n", menuColor("96;1", "ПОЛНЫЙ SUPERSWEEP"), scope)
 		result, err = s.CLISupersweep(ctx, "start", vals)
 	case "3":
-		ptext, e := menuRead(r, out, "Профиль быстрого подбора (1 YouTube, 2 Googlevideo, 3 РКН, 4 Discord, 5 YouTube QUIC): ")
+		ptext, e := menuRead(r, out, "Профиль быстрого подбора (1 YouTube, 2 Googlevideo, 3 РКН, 4 Discord, 5 YouTube + RKN QUIC): ")
 		if e != nil {
 			return 0
 		}

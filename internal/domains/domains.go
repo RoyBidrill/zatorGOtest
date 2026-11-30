@@ -361,12 +361,27 @@ func (m *Manager) Strategy(domain string) (orchestra.Strategy, error) {
 	return m.Locks.GetLock(orchestra.ScopeDefault, norm, string(customProto))
 }
 
-// Entry — запись списка со стратегией (для KindCustom).
+// UDPStrategy возвращает фиксацию UDP-стратегии домена (default-scope);
+// orchestra.StrategyAuto, если её нет.
+func (m *Manager) UDPStrategy(domain string) (orchestra.Strategy, error) {
+	if m.Locks == nil {
+		return orchestra.StrategyAuto, nil
+	}
+	norm, err := Normalize(KindCustom, domain)
+	if err != nil {
+		return 0, err
+	}
+	return m.Locks.GetLock(orchestra.ScopeDefault, norm, string(orchestra.ProtoUDP))
+}
+
+// Entry — запись списка со стратегиями (для KindCustom).
 type Entry struct {
 	Value string
 	// Strategy — фиксация TLS-стратегии; orchestra.StrategyAuto, если её нет
 	// (и всегда для списков без стратегий).
 	Strategy orchestra.Strategy
+	// UDPStrategy — фиксация UDP-стратегии (QUIC); orchestra.StrategyAuto, если её нет.
+	UDPStrategy orchestra.Strategy
 }
 
 // ListWithStrategies возвращает записи списка со стратегиями default-scope.
@@ -377,13 +392,18 @@ func (m *Manager) ListWithStrategies(kind Kind) ([]Entry, error) {
 	}
 	out := make([]Entry, 0, len(items))
 	for _, it := range items {
-		e := Entry{Value: it, Strategy: orchestra.StrategyAuto}
+		e := Entry{Value: it, Strategy: orchestra.StrategyAuto, UDPStrategy: orchestra.StrategyAuto}
 		if kind.HasStrategies() && m.Locks != nil && orchestra.IsCustomDomain(it) {
 			st, err := m.Locks.GetLock(orchestra.ScopeDefault, it, string(customProto))
 			if err != nil {
 				return nil, err
 			}
 			e.Strategy = st
+			udpSt, err := m.Locks.GetLock(orchestra.ScopeDefault, it, string(orchestra.ProtoUDP))
+			if err != nil {
+				return nil, err
+			}
+			e.UDPStrategy = udpSt
 		}
 		out = append(out, e)
 	}
@@ -418,8 +438,10 @@ func (m *Manager) Remove(kind Kind, entry string) (removed bool, err error) {
 		}
 	}
 	if kind.HasStrategies() && m.Locks != nil && orchestra.IsCustomDomain(norm) {
-		if err := m.Locks.ClearEverywhere(norm, string(customProto)); err != nil {
-			return removed, err
+		for _, proto := range []orchestra.Proto{customProto, orchestra.ProtoUDP} {
+			if err := m.Locks.ClearEverywhere(norm, string(proto)); err != nil {
+				return removed, err
+			}
 		}
 	}
 	return removed, nil
@@ -476,14 +498,19 @@ func (m *Manager) moveLocks(oldN, newN string) error {
 		return err
 	}
 	for _, r := range recs {
-		if r.Profile != oldN || r.Proto != customProto {
+		if r.Profile != oldN || (r.Proto != customProto && r.Proto != orchestra.ProtoUDP) {
 			continue
 		}
 		if err := m.Locks.SetLock(r.Scope, newN, string(r.Proto), r.Strategy); err != nil {
 			return err
 		}
 	}
-	return m.Locks.ClearEverywhere(oldN, string(customProto))
+	for _, proto := range []orchestra.Proto{customProto, orchestra.ProtoUDP} {
+		if err := m.Locks.ClearEverywhere(oldN, string(proto)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RestoreFromLocks возвращает в TCP_Custom домены, у которых есть фиксации

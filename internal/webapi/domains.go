@@ -41,8 +41,8 @@ var domainLists = map[string]listDef{
 		file:        func(s *Server) string { return filepath.Join(s.paths.ListsDir, "netrogat.txt") },
 	},
 	"custom_rkn": {
-		name: "custom_rkn", title: "TCP_Custom (RKN-домены)", kind: listKindDomain, custom: true,
-		description: "Свои домены RKN с персональной стратегией (TCP_Custom.txt).",
+		name: "custom_rkn", title: "Свои домены (TLS / QUIC)", kind: listKindDomain, custom: true,
+		description: "Персональные стратегии TLS (P3) и QUIC/UDP (P5) для отдельных доменов · файл TCP_Custom.txt.",
 		file:        func(s *Server) string { return filepath.Join(s.paths.ExtraStratsDir, "TCP_Custom.txt") },
 	},
 	"substring": {
@@ -206,6 +206,14 @@ func (s *Server) customMax() int {
 	return 19
 }
 
+func (s *Server) customUDPMax() int {
+	cfg, _ := s.readConfig()
+	if n := cfg.ProfileMaxStrategyOrDefault(5); n > 0 {
+		return n
+	}
+	return 32
+}
+
 // --- GET ---
 
 func (s *Server) domainsList(d listDef, scope string) (map[string]any, error) {
@@ -230,14 +238,24 @@ func (s *Server) domainsList(d listDef, scope string) (map[string]any, error) {
 		lines, _ = restoreCustomRkn(path, lines, restoreLocks)
 	}
 	strategies := make(map[string]orchestra.Strategy, len(locks))
+	udpStrategies := make(map[string]orchestra.Strategy, len(locks))
 	for _, lock := range locks {
-		if !orchestra.IsCustomDomain(lock.Profile) || lock.Proto != orchestra.ProtoTLS {
+		if !orchestra.IsCustomDomain(lock.Profile) {
 			continue
 		}
-		if current, ok := strategies[lock.Profile]; ok && current != lock.Strategy {
-			strategies[lock.Profile] = orchestra.StrategyAuto
-		} else if !ok {
-			strategies[lock.Profile] = lock.Strategy
+		switch lock.Proto {
+		case orchestra.ProtoTLS:
+			if current, ok := strategies[lock.Profile]; ok && current != lock.Strategy {
+				strategies[lock.Profile] = orchestra.StrategyAuto
+			} else if !ok {
+				strategies[lock.Profile] = lock.Strategy
+			}
+		case orchestra.ProtoUDP:
+			if current, ok := udpStrategies[lock.Profile]; ok && current != lock.Strategy {
+				udpStrategies[lock.Profile] = orchestra.StrategyAuto
+			} else if !ok {
+				udpStrategies[lock.Profile] = lock.Strategy
+			}
 		}
 	}
 	items := []map[string]any{}
@@ -250,16 +268,24 @@ func (s *Server) domainsList(d listDef, scope string) (map[string]any, error) {
 				n = int(st)
 			}
 			item["strategy"] = n
+			var udpPtr *int
+			if st, ok := udpStrategies[key]; ok && !st.IsAuto() {
+				v := int(st)
+				udpPtr = &v
+			}
+			item["udp_strategy"] = udpPtr
 		}
 		items = append(items, item)
 	}
 	max := 0
+	maxUDP := 0
 	if d.custom {
 		max = s.customMax()
+		maxUDP = s.customUDPMax()
 	}
 	return map[string]any{
 		"list": d.name, "title": d.title, "description": d.description, "kind": d.kind,
-		"is_custom_rkn": d.custom, "max_strategy": max, "items": items,
+		"is_custom_rkn": d.custom, "max_strategy": max, "max_udp_strategy": maxUDP, "items": items,
 	}, nil
 }
 
@@ -460,8 +486,14 @@ func (s *Server) domainsAction(r *http.Request, d listDef, p params, scope strin
 		}
 		out := map[string]any{"ok": true}
 		if d.custom {
-			if err := s.store.ClearEverywhere(value, "tls"); err != nil {
-				out["warning"] = "Домен удалён из списка, но лок стратегии не снят: " + err.Error()
+			var failed []string
+			for _, proto := range []string{"tls", "udp"} {
+				if err := s.store.ClearEverywhere(value, proto); err != nil {
+					failed = append(failed, proto+": "+err.Error())
+				}
+			}
+			if len(failed) > 0 {
+				out["warning"] = "Домен удалён из списка, но лок стратегии не снят: " + strings.Join(failed, "; ")
 			}
 		}
 		return out, nil
@@ -524,8 +556,10 @@ func (s *Server) domainsAction(r *http.Request, d listDef, p params, scope strin
 		if d.custom {
 			var failed int
 			for _, e := range entries {
-				if err := s.store.ClearEverywhere(e, "tls"); err != nil {
-					failed++
+				for _, proto := range []string{"tls", "udp"} {
+					if err := s.store.ClearEverywhere(e, proto); err != nil {
+						failed++
+					}
 				}
 			}
 			if failed > 0 {
@@ -542,6 +576,13 @@ func (s *Server) domainsAction(r *http.Request, d listDef, p params, scope strin
 		if err != nil {
 			return nil, err
 		}
+		proto := strings.ToLower(p.Get("proto"))
+		if proto == "" {
+			proto = "tls"
+		}
+		if proto != "tls" && proto != "udp" {
+			return nil, errf(http.StatusBadRequest, "Некорректный протокол: "+proto)
+		}
 		raw := p.Get("strategy")
 		if !strategyRe.MatchString(raw) {
 			return nil, errf(http.StatusBadRequest, "Некорректная стратегия")
@@ -550,6 +591,16 @@ func (s *Server) domainsAction(r *http.Request, d listDef, p params, scope strin
 			return nil, errf(http.StatusBadRequest, "Домена нет в списке")
 		}
 		n, _ := strconv.Atoi(raw)
+		if proto == "udp" {
+			maxUDP := s.customUDPMax()
+			if n < 0 || n > maxUDP {
+				return nil, errf(http.StatusBadRequest, fmt.Sprintf("Стратегия вне диапазона (0..%d)", maxUDP))
+			}
+			if err := s.store.SetLock(scope, domain, "udp", orchestra.Strategy(n)); err != nil {
+				return nil, errf(http.StatusInternalServerError, "Не удалось сохранить стратегию: "+err.Error())
+			}
+			return map[string]any{"ok": true, "proto": "udp", "udp_strategy": n}, nil
+		}
 		max := s.customMax()
 		if n < 1 || n > max {
 			return nil, errf(http.StatusBadRequest, fmt.Sprintf("Стратегия вне диапазона (1..%d)", max))
@@ -567,10 +618,17 @@ func (s *Server) domainsAction(r *http.Request, d listDef, p params, scope strin
 		if err != nil {
 			return nil, err
 		}
-		if err := s.store.ClearLock(scope, domain, "tls"); err != nil {
+		proto := strings.ToLower(p.Get("proto"))
+		if proto == "" {
+			proto = "tls"
+		}
+		if proto != "tls" && proto != "udp" {
+			return nil, errf(http.StatusBadRequest, "Некорректный протокол: "+proto)
+		}
+		if err := s.store.ClearLock(scope, domain, proto); err != nil {
 			return nil, errf(http.StatusInternalServerError, "Не удалось сбросить стратегию: "+err.Error())
 		}
-		return map[string]any{"ok": true}, nil
+		return map[string]any{"ok": true, "proto": proto}, nil
 
 	case "check":
 		if !d.custom {
@@ -729,7 +787,7 @@ func (s *Server) googlevideoAction(p params) (map[string]any, error) {
 	return nil, errf(http.StatusBadRequest, "Неизвестное действие: "+p.Get("action"))
 }
 
-// renameLocks переносит фиксации домена (default и per-mark) на новое имя.
+// renameLocks переносит фиксации домена (default и per-mark, tls и udp) на новое имя.
 // При ошибке SetLock откатывает уже записанные new-локи и не трогает old.
 func (s *Server) renameLocks(old, next string) error {
 	scopes, err := s.store.ListScopes()
@@ -738,24 +796,29 @@ func (s *Server) renameLocks(old, next string) error {
 	}
 	type moved struct {
 		scope string
+		proto string
 		st    orchestra.Strategy
 	}
 	var done []moved
 	for _, sc := range scopes {
-		st, err := s.store.GetLock(sc, old, "tls")
-		if err != nil || st.IsAuto() {
-			continue
-		}
-		if err := s.store.SetLock(sc, next, "tls", st); err != nil {
-			for _, m := range done {
-				_ = s.store.ClearLock(m.scope, next, "tls")
+		for _, proto := range []string{"tls", "udp"} {
+			st, err := s.store.GetLock(sc, old, proto)
+			if err != nil || st.IsAuto() {
+				continue
 			}
+			if err := s.store.SetLock(sc, next, proto, st); err != nil {
+				for _, m := range done {
+					_ = s.store.ClearLock(m.scope, next, m.proto)
+				}
+				return err
+			}
+			done = append(done, moved{scope: sc, proto: proto, st: st})
+		}
+	}
+	for _, proto := range []string{"tls", "udp"} {
+		if err := s.store.ClearEverywhere(old, proto); err != nil {
 			return err
 		}
-		done = append(done, moved{scope: sc, st: st})
-	}
-	if err := s.store.ClearEverywhere(old, "tls"); err != nil {
-		return err
 	}
 	return nil
 }

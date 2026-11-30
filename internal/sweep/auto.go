@@ -54,7 +54,11 @@ type ProfileSweepConfig struct {
 	Name string
 	// Profile, Protos — профиль и его протоколы (nil — по таблице профилей).
 	Profile int
+	// Domain — если задан, пробный лок Try ставится на домен (domain/tls), а не на профиль.
+	Domain  string
 	Protos  []string
+	// StopOnFirst завершает перебор при первой зелёной (TokenOK) стратегии.
+	StopOnFirst bool
 	// Label и URL — цель проверки.
 	Label, URL string
 	// Max — число стратегий профиля (перебор 1..Max при пустом Order).
@@ -208,8 +212,16 @@ func (e *Env) AutoSweepProfile(ctx context.Context, cfg ProfileSweepConfig) (Pro
 		}
 	}
 	target := strconv.Itoa(cfg.Profile)
+	if cfg.Domain != "" {
+		target = cfg.Domain
+	}
+	protos := cfg.Protos
+	if cfg.Domain != "" {
+		protos = []string{"tls"}
+	}
 	var acc profileResultAccumulator
 	var runErr error
+	var stoppedEarly bool
 
 	for idx, s := range order {
 		if ctx.Err() != nil {
@@ -223,7 +235,7 @@ func (e *Env) AutoSweepProfile(ctx context.Context, cfg ProfileSweepConfig) (Pro
 			mediaURLs = cfg.GetMediaURLs()
 		}
 		tr, err := e.Try(ctx, TryRequest{
-			Profile: cfg.Profile, Protos: cfg.Protos, Strategy: s,
+			Profile: cfg.Profile, Domain: cfg.Domain, Protos: protos, Strategy: s,
 			Label: cfg.Label, URL: cfg.URL, TLSPref: cfg.TLSPref, MarkUnknown: cfg.MarkUnknown, MediaURLs: mediaURLs,
 		})
 		if err != nil {
@@ -237,6 +249,11 @@ func (e *Env) AutoSweepProfile(ctx context.Context, cfg ProfileSweepConfig) (Pro
 		acc.Add(tr, row)
 		if cfg.OnRow != nil {
 			cfg.OnRow(row)
+		}
+
+		if cfg.StopOnFirst && tr.Verdict == TokenOK {
+			stoppedEarly = true
+			break
 		}
 
 		if idx < len(order)-1 {
@@ -255,7 +272,11 @@ func (e *Env) AutoSweepProfile(ctx context.Context, cfg ProfileSweepConfig) (Pro
 			}
 		}
 	}
-	return acc.Finalize(len(order)), runErr
+	res := acc.Finalize(len(order))
+	if stoppedEarly && runErr == nil && ctx.Err() == nil {
+		res.Interrupted = false
+	}
+	return res, runErr
 }
 
 func dlSize(tr TryResult) int {

@@ -48,7 +48,7 @@ var profileTable = [MaxProfile + 1]profileMeta{
 	2:  {"Googlevideo", "Видео-домены YouTube (стратегия из lock)", "TCP 443 (Googlevideo)", []string{"tls"}, 44},
 	3:  {"RKN Лист", "Основные блокировки сайтов", "TCP 443 (RKN)", []string{"tls"}, 44},
 	4:  {"Discord TCP", "TCP профиль Discord", "TCP 443 (Discord)", []string{"tls"}, 28},
-	5:  {"YouTube QUIC", "UDP 443 для YouTube", "UDP 443 (QUIC)", []string{"udp"}, 32},
+	5:  {"YouTube + RKN QUIC", "UDP 443 для YouTube и доменов RKN/Custom", "UDP 443 (YouTube + RKN QUIC)", []string{"udp"}, 32},
 	6:  {"Voice UDP", "Discord/STUN и голосовые сервисы", "UDP Voice (Discord/STUN)", []string{"udp"}, 32},
 	7:  {"UDP Games", "Игровой UDP (порты 1026-65531)", "UDP Games (1026-65531)", []string{"udp"}, 20},
 	8:  {"Fallback TLS", "Безразборный режим TLS (profile 8)", "Fallback TLS", []string{"tls"}, 44},

@@ -260,3 +260,41 @@ func TestProgressRow_TSV(t *testing.T) {
 		t.Errorf("empty fields must be dashes: %q", empty)
 	}
 }
+
+func TestAutoSweep_DomainAndStopOnFirst(t *testing.T) {
+	st := newStore(t)
+	chk := newScripted(st, map[string]string{"https://sub.example.com/": "sub.example.com"}, func(_ string, s int) netcheck.TargetResult {
+		if s == 2 {
+			return resGood("0.5")
+		}
+		if s == 3 {
+			return resGood("0.1")
+		}
+		return resFail()
+	})
+	rec := &sleepRec{}
+	env := &Env{Locks: st, Checker: chk, Sleep: rec.sleep}
+	res, err := env.AutoSweepProfile(context.Background(), ProfileSweepConfig{
+		Profile:     1,
+		Domain:      "sub.example.com",
+		StopOnFirst: true,
+		URL:         "https://sub.example.com/",
+		Max:         3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Interrupted || res.Best != 2 || len(res.Rows) != 2 {
+		t.Fatalf("StopOnFirst domain result = %+v", res)
+	}
+	if res.Rows[0].Target != "sub.example.com" {
+		t.Errorf("row target = %q, want sub.example.com", res.Rows[0].Target)
+	}
+	// Пробный лок должен быть записан только для домена (tls), но не для профиля 1.
+	if s, _ := st.GetLock("default", "sub.example.com", "tls"); s != 2 {
+		t.Errorf("domain lock = %v, want 2", s)
+	}
+	if s, _ := st.GetLock("default", "1", "tls"); !s.IsAuto() {
+		t.Errorf("profile 1 lock must stay auto, got %v", s)
+	}
+}

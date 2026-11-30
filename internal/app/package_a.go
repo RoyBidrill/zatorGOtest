@@ -135,12 +135,6 @@ func (a *App) ApplyZapretRuntime() (fwHook string, err error) {
 		if err := cfg.Save(); err != nil {
 			return "", err
 		}
-		defPath := filepath.Join(a.Paths.ConfigDir, "config.default")
-		if def, e := config.Load(defPath); e == nil {
-			_ = a.migratePackageA(def)
-			_, _ = def.CollapseDuplicateNew()
-			_ = def.Save()
-		}
 	}
 
 	argsFile := filepath.Join(a.Paths.ZapretRoot, "nfqws2.args")

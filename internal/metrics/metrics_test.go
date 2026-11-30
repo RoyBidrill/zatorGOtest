@@ -296,3 +296,30 @@ func TestManagerConcurrentAccessAndHistoryCap(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestReadLuaSnapshotLockSource(t *testing.T) {
+	tmpDir := t.TempDir()
+	now := time.Unix(1700000000, 0)
+	content := strings.Join([]string{
+		"# v=1 ts=1700000000 seq=1",
+		"d\t1700000000\tlegacy.example\t3\ttls\t5\tdesync\tok\t2",
+		"d\t1700000000\tapi.x.com\t3\ttls\t30\tdesync\tok\t1\tdomain",
+		"d\t1700000000\tx.com\t5\tudp\t26\tdesync\tok\t3\tprofile",
+		"d\t1700000000\trr1---sn-abc.googlevideo.com\t2\ttls\t14\tdesync\tok\t1\tpop",
+		"d\t1700000000\texample.org\t3\ttls\t7\tdesync\tok\t1\tauto",
+		"d\t1700000000\tfresh.org\t1\ttls\t1\tdesync\tok\t1\tdefault!",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, luaSnapFile), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := ReadLuaSnapshot(tmpDir, now, true, "", "")
+	if !got.Available || len(got.Domains) != 6 {
+		t.Fatalf("unexpected domains: %+v", got.Domains)
+	}
+	wantSources := []string{"", "domain", "profile", "pop", "auto", "default"}
+	for i, want := range wantSources {
+		if got.Domains[i].LockSource != want {
+			t.Errorf("domain[%d] (%s) LockSource = %q, want %q", i, got.Domains[i].Host, got.Domains[i].LockSource, want)
+		}
+	}
+}

@@ -178,14 +178,15 @@ type DPIProfileStat struct {
 
 // DPIDomainEvent — запись о недавнем обработанном домене.
 type DPIDomainEvent struct {
-	TS       int64  `json:"ts"`
-	Host     string `json:"host"`
-	Profile  int    `json:"profile"`
-	Proto    string `json:"proto"`
-	Strategy int    `json:"strategy"`
-	Action   string `json:"action"` // desync|excluded|disabled|auto
-	Event    string `json:"event"`  // ok|rst_drop|stall|tls_alert|h2_err|block_page|dpi_stub
-	Count    uint64 `json:"count,omitempty"`
+	TS         int64  `json:"ts"`
+	Host       string `json:"host"`
+	Profile    int    `json:"profile"`
+	Proto      string `json:"proto"`
+	Strategy   int    `json:"strategy"`
+	Action     string `json:"action"` // desync|excluded|disabled|auto
+	Event      string `json:"event"`  // ok|rst_drop|stall|tls_alert|h2_err|block_page|dpi_stub
+	Count      uint64 `json:"count,omitempty"`
+	LockSource string `json:"lock_source,omitempty"`
 }
 
 // AutoLockedStats отражает количество записей в auto_locked.tsv.

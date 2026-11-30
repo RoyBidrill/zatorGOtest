@@ -677,7 +677,7 @@ async function saveTlsProfile(id: string) {
             @click="toggleRow('5')"
           >
             <span class="prof-id">5</span>
-            <strong class="prof-title">YouTube QUIC (UDP 443)</strong>
+            <strong class="prof-title">YouTube + RKN QUIC (UDP 443)</strong>
             <span class="matrix-badges">
               <span class="chip mode-pill">quic</span>
             </span>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { domains, serviceAction } from '../../api/endpoints'
 import type { MetricsDPIDomainEvent, MetricsDPIProfileStat } from '../../api/types'
 import { isProfileDisabled } from '../../gating'
@@ -26,6 +27,7 @@ import Icon from '../ui/Icon.vue'
 
 type InspectorTab = 'domains' | 'dpi' | 'resources'
 
+const router = useRouter()
 const activeTab = ref<InspectorTab>(effectiveMetricsMode.value === 'full' ? 'domains' : 'dpi')
 const searchQuery = ref('')
 const profileFilter = ref('all')
@@ -70,6 +72,31 @@ function eventBadge(row: MetricsDPIDomainEvent) {
   return ACTION_LABELS[row.action] || { label: row.action || 'desync', cls: '' }
 }
 
+const LOCK_SOURCE_BADGES: Record<string, { label: string; cls: string; title: string }> = {
+  domain: { label: 'домен', cls: 'is-ok', title: 'Применена персональная стратегия домена' },
+  pop: { label: 'POP', cls: 'is-info', title: 'Применён POP-автолок (Googlevideo)' },
+  profile: { label: 'профиль', cls: '', title: 'Применена стратегия профиля' },
+  auto: { label: 'авто', cls: 'is-info', title: 'Авторотация (SLM / circular_quality)' },
+  default: { label: 'баз.', cls: '', title: 'Базовая стратегия по умолчанию' },
+}
+
+function lockSourceBadge(src?: string) {
+  return src ? (LOCK_SOURCE_BADGES[src] || null) : null
+}
+
+function sweepDomain(row: MetricsDPIDomainEvent) {
+  const targetProfile = [1, 2, 3, 4].includes(row.profile) ? row.profile : 3
+  void router.push({
+    path: '/sweep',
+    query: {
+      mode: 'quick',
+      domain_only: '1',
+      profile: String(targetProfile),
+      domain: row.host,
+    },
+  })
+}
+
 const availableProfileIds = computed(() => {
   const ids = new Set<number>()
   for (const p of status.value?.profiles || []) {
@@ -99,6 +126,7 @@ const filteredDomains = computed(() => {
       prev.profile === row.profile &&
       prev.proto === row.proto &&
       prev.strategy === row.strategy &&
+      (prev.lock_source || '') === (row.lock_source || '') &&
       prev.action === row.action &&
       prev.event === row.event
     ) {
@@ -493,7 +521,17 @@ async function checkHost(host: string) {
                   </td>
                   <td class="mono">{{ row.profile ? `P${row.profile}` : '—' }}</td>
                   <td class="mono muted-cell">{{ row.proto || 'tls' }}</td>
-                  <td class="mono">{{ row.strategy ? `#${row.strategy}` : '—' }}</td>
+                  <td class="mono">
+                    <span class="strat-wrap">
+                      <span>{{ row.strategy ? `#${row.strategy}` : '—' }}</span>
+                      <span
+                        v-if="lockSourceBadge(row.lock_source)"
+                        class="chip source-chip"
+                        :class="lockSourceBadge(row.lock_source)!.cls"
+                        :title="lockSourceBadge(row.lock_source)!.title"
+                      >{{ lockSourceBadge(row.lock_source)!.label }}</span>
+                    </span>
+                  </td>
                   <td>
                     <span class="chip mono" :class="eventBadge(row).cls">{{ eventBadge(row).label }}</span>
                   </td>
@@ -527,6 +565,16 @@ async function checkHost(host: string) {
                         @click="checkHost(row.host)"
                       >
                         Проверить
+                      </button>
+                      <button
+                        v-if="row.proto !== 'udp'"
+                        type="button"
+                        class="ghost compact-btn"
+                        title="Быстрый подбор персональной стратегии для домена"
+                        :disabled="Boolean(rowBusy)"
+                        @click="sweepDomain(row)"
+                      >
+                        Подобрать
                       </button>
                     </div>
                   </td>
@@ -934,6 +982,17 @@ async function checkHost(host: string) {
 
 .muted-cell {
   color: var(--muted);
+}
+
+.strat-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.source-chip {
+  font-size: 0.7rem;
+  padding: 0.06rem 0.38rem;
 }
 
 .col-actions {

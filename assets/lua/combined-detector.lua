@@ -1588,6 +1588,40 @@ function circular_quality(ctx, desync)
         error("circular_quality: add strategy=N tag argument to each following instance ! N must start from 1 and increment")
     end
 
+    local qproto = (desync.dis and desync.dis.udp) and "udp" or
+        ((desync.l7payload == "http_req" or desync.l7payload == "http_reply" or desync.l7proto == "http") and "http" or "tls")
+    local manual_host = hostname or (desync.track and desync.track.hostname)
+    local manual_locked = (manual_host and manual_host ~= "" and type(locked_strategy_for_host) == "function")
+        and locked_strategy_for_host(manual_host, qproto, scope) or nil
+    if manual_locked ~= nil then
+        local pnum = tonumber(tostring(desync.arg and desync.arg.key or ""):match("(%d+)")) or 0
+        if manual_locked == 0 then
+            if z2r_metrics_domain then
+                z2r_metrics_domain(desync, manual_host, pnum, qproto, 0, "disabled", "ok", "domain")
+            end
+            if ctx then execution_plan_cancel(ctx) end
+            if desync.plan then plan_clear(desync) end
+            DLOG("circular_quality: manual domain lock=0 host=" .. tostring(manual_host))
+            return VERDICT_PASS
+        elseif manual_locked >= 1 and manual_locked <= hrec.ctstrategy then
+            hrec.nstrategy = manual_locked
+            hrec._last_strategy = manual_locked
+            DLOG("circular_quality: manual domain lock strategy " .. manual_locked .. " host=" .. tostring(manual_host))
+            if z2r_metrics_domain then
+                z2r_metrics_domain(desync, manual_host, pnum, qproto, manual_locked, "desync", "ok", "domain")
+            end
+            local verdict = VERDICT_PASS
+            while true do
+                local instance = plan_instance_pop(desync)
+                if not instance then break end
+                if instance.arg.strategy and tonumber(instance.arg.strategy) == manual_locked then
+                    verdict = blob_override_execute(desync, verdict, instance, desync.arg.key)
+                end
+            end
+            return verdict
+        end
+    end
+
     local skip_pass = false
 
     if not hrec.nstrategy then
@@ -1866,7 +1900,8 @@ function circular_quality(ctx, desync)
          " profile=" .. (desync.arg.key or "default") .. " host=" .. (hostkey or "?"))
     if z2r_metrics_domain then
         local pnum = tonumber(tostring(desync.arg and desync.arg.key or ""):match("(%d+)")) or 0
-        z2r_metrics_domain(desync, hostkey, pnum, desync.l7proto, hrec.nstrategy, "desync", "ok")
+        local lock_source = (askey_now == "2" and locked) and "pop" or "auto"
+        z2r_metrics_domain(desync, hostkey, pnum, desync.l7proto, hrec.nstrategy, "desync", "ok", lock_source)
     end
     -- Log strategy switches to RAM file (last 3 entries)
     if hrec._last_strategy and hrec._last_strategy ~= hrec.nstrategy then

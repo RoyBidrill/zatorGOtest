@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net/http"
@@ -240,6 +241,44 @@ func pathExists(path string) bool {
 	return err == nil
 }
 
+func parseConfigLastModified(path string) (time.Time, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for i := 0; i < 5 && sc.Scan(); i++ {
+		line := strings.TrimSpace(sc.Text())
+		const prefix = "# last modified:"
+		if len(line) < len(prefix) || !strings.EqualFold(line[:len(prefix)], prefix) {
+			continue
+		}
+		raw := strings.TrimSpace(line[len(prefix):])
+		if t, err := time.Parse("2006-01-02 15:04:05 UTC", raw); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func configTemplatePending(livePath, defPath string) bool {
+	a, err := os.Stat(livePath)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(defPath)
+	if err != nil {
+		return false
+	}
+	if liveHdr, ok1 := parseConfigLastModified(livePath); ok1 {
+		if defHdr, ok2 := parseConfigLastModified(defPath); ok2 && !defHdr.After(liveHdr) {
+			return false
+		}
+	}
+	return b.ModTime().Truncate(time.Second).After(a.ModTime().Truncate(time.Second))
+}
+
 func (s *Server) versionPayload(ctx context.Context) map[string]any {
 	if ctx == nil {
 		ctx = context.Background()
@@ -252,12 +291,7 @@ func (s *Server) versionPayload(ctx context.Context) map[string]any {
 	date := fileDate(filepath.Join(s.paths.ConfigDir, "zator.json"))
 	cfgDate := fileDate(s.paths.ZapretConfig)
 	defDate := fileDate(s.defaultConfigPath())
-	pending := false
-	if a, err := os.Stat(s.paths.ZapretConfig); err == nil {
-		if b, err := os.Stat(s.defaultConfigPath()); err == nil && b.ModTime().After(a.ModTime()) {
-			pending = true
-		}
-	}
+	pending := configTemplatePending(s.paths.ZapretConfig, s.defaultConfigPath())
 	out := map[string]any{
 		"zapret2_version":       in.Version,
 		"zapret2_source":        string(in.Source),

@@ -23,9 +23,10 @@ import (
 const (
 	DefaultDir        = "/tmp/z2r-supersweep"
 	DefaultSettle     = 2 * time.Second  // TTL кеша Lua после записи лока
-	DefaultPause      = 5 * time.Second  // пауза между проверками
-	DefaultRKNPause   = 60 * time.Second // пауза между проверками РКН
-	DefaultPhasePause = 30 * time.Second // пауза между фазами
+	DefaultPause       = 5 * time.Second  // пауза между проверками
+	DefaultRKNPause    = 60 * time.Second // пауза между проверками РКН
+	DefaultDomainPause = 5 * time.Second  // пауза при быстром подборе одного домена РКН
+	DefaultPhasePause  = 30 * time.Second // пауза между фазами
 	DefaultGreenPause = 5 * time.Second  // пауза после зелёной (обе TLS) стратегии
 	DefaultRKNPar     = 2
 )

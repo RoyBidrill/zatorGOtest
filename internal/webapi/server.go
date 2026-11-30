@@ -433,8 +433,8 @@ func (s *Server) maxStrategy(id int) int {
 	return c.ProfileMaxStrategyOrDefault(id)
 }
 
-// editConfigs применяет fn к живому config zapret2 и (по возможности) к
-// config.default; запись выполняется только если fn не вернула ошибку.
+// editConfigs применяет fn только к живому config zapret2; запись выполняется
+// только если fn не вернула ошибку. Шаблон config.default не изменяется.
 func (s *Server) editConfigs(fn func(*config.Config) error) error {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
@@ -448,15 +448,7 @@ func (s *Server) editConfigs(fn func(*config.Config) error) error {
 	if err := fn(live); err != nil {
 		return err
 	}
-	if err := live.Save(); err != nil {
-		return err
-	}
-	if def, err := config.Load(s.defaultConfigPath()); err == nil {
-		if fn(def) == nil {
-			_ = def.Save()
-		}
-	}
-	return nil
+	return live.Save()
 }
 
 // --- служба ---

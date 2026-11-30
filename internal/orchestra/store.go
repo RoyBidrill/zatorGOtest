@@ -138,7 +138,7 @@ func (s *Store) key(scope, profile, proto string) (key, error) {
 	}
 	switch {
 	case IsCustomDomain(pr):
-		if po != ProtoTLS {
+		if po != ProtoTLS && po != ProtoUDP {
 			return key{}, fmt.Errorf("%w: protocol %s is not valid for custom domain %s", ErrInvalid, po, pr)
 		}
 	case digitsRe.MatchString(pr):
@@ -159,8 +159,12 @@ func (s *Store) checkRange(k key, st Strategy) error {
 	if st <= 0 || s.MaxStrategy == nil {
 		return nil
 	}
-	id := 3 // подбор кастомных доменов идёт в диапазоне профиля 3
-	if !IsCustomDomain(k.profile) {
+	id := 3 // подбор кастомных TLS-доменов идёт в диапазоне профиля 3
+	if IsCustomDomain(k.profile) {
+		if k.proto == ProtoUDP {
+			id = 5
+		}
+	} else {
 		id, _ = strconv.Atoi(k.profile)
 	}
 	if limit := s.MaxStrategy(id); limit > 0 && int(st) > limit {

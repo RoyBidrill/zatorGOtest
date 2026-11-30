@@ -396,6 +396,99 @@ func TestRenameLocksRollbackOnSetLockError(t *testing.T) {
 	}
 }
 
+func TestDomainsCustomRKNUDP(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	resp, out := e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "add", "domain", "x.com")
+	wantOK(t, resp, out)
+	beforeTargets := len(e.checker.targets)
+
+	// Проверка max_udp_strategy и исходного udp_strategy == nil.
+	resp, meta := e.get("/cgi-bin/domains.cgi?list=custom_rkn")
+	wantStatus(t, resp, http.StatusOK)
+	if meta["max_udp_strategy"] != float64(32) {
+		t.Fatalf("max_udp_strategy = %v, want 32", meta["max_udp_strategy"])
+	}
+	rawItems := meta["items"].([]any)
+	if len(rawItems) != 1 || rawItems[0].(map[string]any)["udp_strategy"] != nil {
+		t.Fatalf("initial item = %v, want udp_strategy=nil", rawItems)
+	}
+
+	// Установка UDP-стратегии 12 не должна вызывать TLS checkDomain.
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "set_strategy", "domain", "x.com", "proto", "udp", "strategy", "12")
+	wantOK(t, resp, out)
+	if out["proto"] != "udp" || out["udp_strategy"] != float64(12) {
+		t.Fatalf("set_strategy udp 12 = %v", out)
+	}
+	if len(e.checker.targets) != beforeTargets {
+		t.Errorf("UDP set_strategy unexpectedly ran TLS checkDomain: %v", e.checker.targets)
+	}
+
+	// 0 = отключить QUIC-desync для домена.
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "set_strategy", "domain", "x.com", "proto", "udp", "strategy", "0")
+	wantOK(t, resp, out)
+	items := domainItems(t, e, "custom_rkn")
+	if items[0]["udp_strategy"] != float64(0) {
+		t.Fatalf("udp_strategy after 0 = %v, want 0", items[0])
+	}
+
+	// Вне диапазона -> 400.
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "set_strategy", "domain", "x.com", "proto", "udp", "strategy", "33")
+	wantError(t, resp, out, 400, "Стратегия вне диапазона (0..32)")
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "set_strategy", "domain", "x.com", "proto", "http", "strategy", "1")
+	wantError(t, resp, out, 400, "Некорректный протокол: http")
+
+	// Задаём оба протокола (tls=5, udp=18) -> rename -> clear_strategy(udp) -> remove.
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "set_strategy", "domain", "x.com", "strategy", "5")
+	wantOK(t, resp, out)
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "set_strategy", "domain", "x.com", "proto", "udp", "strategy", "18")
+	wantOK(t, resp, out)
+
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "rename", "domain", "x.com", "new_domain", "twitter.com")
+	wantOK(t, resp, out)
+	items = domainItems(t, e, "custom_rkn")
+	if len(items) != 1 || items[0]["value"] != "twitter.com" || items[0]["strategy"] != float64(5) || items[0]["udp_strategy"] != float64(18) {
+		t.Fatalf("after rename = %v", items)
+	}
+
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "clear_strategy", "domain", "twitter.com", "proto", "udp")
+	wantOK(t, resp, out)
+	items = domainItems(t, e, "custom_rkn")
+	if items[0]["udp_strategy"] != nil || items[0]["strategy"] != float64(5) {
+		t.Fatalf("after clear_strategy udp = %v", items)
+	}
+
+	// Самолечение: домен с одним только UDP-локом восстанавливается в списке.
+	if err := e.srv.Store().SetLock("default", "only-udp.example", "udp", 7); err != nil {
+		t.Fatal(err)
+	}
+	items = domainItems(t, e, "custom_rkn")
+	if len(items) != 2 || items[1]["value"] != "only-udp.example" || items[1]["udp_strategy"] != float64(7) {
+		t.Fatalf("restore udp-only domain = %v", items)
+	}
+
+	// remove чистит оба протокола.
+	if err := e.srv.Store().SetLock("default", "only-udp.example", "tls", 4); err != nil {
+		t.Fatal(err)
+	}
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "remove", "domain", "only-udp.example")
+	wantOK(t, resp, out)
+	if st, _ := e.srv.Store().GetLock("default", "only-udp.example", "udp"); !st.IsAuto() {
+		t.Errorf("udp lock left after remove: %v", st)
+	}
+	if st, _ := e.srv.Store().GetLock("default", "only-udp.example", "tls"); !st.IsAuto() {
+		t.Errorf("tls lock left after remove: %v", st)
+	}
+
+	// clear чистит оба протокола.
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "set_strategy", "domain", "twitter.com", "proto", "udp", "strategy", "9")
+	wantOK(t, resp, out)
+	resp, out = e.post("/cgi-bin/domains.cgi", "list", "custom_rkn", "action", "clear")
+	wantOK(t, resp, out)
+	if st, _ := e.srv.Store().GetLock("default", "twitter.com", "udp"); !st.IsAuto() {
+		t.Errorf("udp lock left after clear: %v", st)
+	}
+}
+
 func buildTar(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer

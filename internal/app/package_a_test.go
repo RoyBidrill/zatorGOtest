@@ -237,3 +237,44 @@ NFQWS2_OPT="
 		t.Fatalf("generated nfqws2.args invalid: %v", err)
 	}
 }
+
+func TestApplyZapretRuntimeDoesNotModifyConfigDefault(t *testing.T) {
+	t.Setenv(googlevideo.EnvListURL, "off")
+	root := t.TempDir()
+	p := paths.Paths{
+		ZatorRoot:  root,
+		StateDir:   filepath.Join(root, "state"),
+		ConfigDir:  filepath.Join(root, "config"),
+		ZapretRoot: filepath.Join(root, "zapret2"),
+		LuaDir:     filepath.Join(root, "lua"),
+	}
+	p.ZapretConfig = filepath.Join(p.ZapretRoot, "config")
+	if err := os.MkdirAll(p.ZapretRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(p.ConfigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := NewWith(p, platform.Platform{})
+
+	defPath := filepath.Join(p.ConfigDir, "config.default")
+	defContent := "# Last modified: 2026-11-22 22:11:39 UTC\nZ2R_WSSIZE_RAMP_SKIP=--skip\nNFQWS2_OPT=\"\n--new\n\n--new\n--filter-tcp=443\n\"\n"
+	if err := os.WriteFile(defPath, []byte(defContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	liveContent := "Z2R_WSSIZE_RAMP_ENABLE=1\nZ2R_WSSIZE_RAMP_SKIP=--skip\nNFQWS2_OPT=\"\n#Z2R_AUTO_STANDARD_BEGIN\n--filter-tcp=443\n--new\n\n--new\n\"\n"
+	if err := os.WriteFile(p.ZapretConfig, []byte(liveContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.ApplyZapretRuntime(); err != nil {
+		t.Fatalf("ApplyZapretRuntime: %v", err)
+	}
+	gotDef, err := os.ReadFile(defPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotDef) != defContent {
+		t.Fatalf("config.default was modified by ApplyZapretRuntime:\ngot:\n%s\nwant:\n%s", string(gotDef), defContent)
+	}
+}

@@ -269,3 +269,40 @@ func TestSweepRKN_UnknownBecomesFail(t *testing.T) {
 		t.Errorf("winner = %+v", res.Winner)
 	}
 }
+
+func TestSweepRKN_StopOnFirst(t *testing.T) {
+	rec := &sleepRec{}
+	env, chk := rknEnv(t, rec, func(_ string, s int) netcheck.TargetResult {
+		if s == 2 {
+			return resGood("0.5")
+		}
+		if s > 2 {
+			return resGood("0.2")
+		}
+		return resFail()
+	})
+	res, err := env.SweepRKN(context.Background(), RKNSweepConfig{
+		Targets: rknTargets[:1], Max: 4, StopOnFirst: true, Pause: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Interrupted {
+		t.Error("StopOnFirst must not mark completed early stop as interrupted")
+	}
+	if got := chk.callLog(); !reflect.DeepEqual(got, []string{"a.com:1", "a.com:2"}) {
+		t.Errorf("callLog = %v, want [a.com:1 a.com:2]", got)
+	}
+	if res.Winner.OK != 2 {
+		t.Errorf("winner = %+v, want OK=2", res.Winner)
+	}
+	var pauses []time.Duration
+	for _, d := range rec.list() {
+		if d > 0 {
+			pauses = append(pauses, d)
+		}
+	}
+	if len(pauses) != 1 || pauses[0] != 5*time.Second {
+		t.Errorf("non-zero pauses = %v (all=%v), want [5s]", pauses, rec.list())
+	}
+}

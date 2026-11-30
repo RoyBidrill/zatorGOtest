@@ -3,11 +3,13 @@ package webapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AloofLibra/zator/internal/firewall"
 	"github.com/AloofLibra/zator/internal/netcheck"
@@ -100,6 +102,7 @@ func (s *Server) newSweeperLocked() (Sweeper, error) {
 		wsChecker.H3Env = base.H3Env
 	}
 
+	var coord *sweep.Coordinator
 	cfg := sweep.Config{
 		Dir:           s.sweepDir(),
 		ArchiveDir:    paths.RuntimeTempDir(s.paths.ZatorRoot),
@@ -127,11 +130,19 @@ func (s *Server) newSweeperLocked() (Sweeper, error) {
 				return
 			}
 			if rep.State == sweep.StateDone && len(rep.Applied) > 0 {
+				if rep.DomainOnly {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					added, restarted, notice := s.ensureDomainRouted(ctx, rep)
+					cancel()
+					if coord != nil {
+						coord.UpdatePostApplyNote(rep.Started, added, restarted, notice)
+					}
+				}
 				s.notifyTelemetry()
 			}
 		},
 	}
-	coord, err := sweep.New(cfg)
+	coord, err = sweep.New(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +231,40 @@ func (s *Server) supersweepAction(p params) (map[string]any, error) {
 			sp.QuickProfile = profile
 			sp.QuickAddress = p.Raw("address")
 		}
+		if raw := strings.ToLower(p.Get("domain_only")); raw != "" {
+			val, ok := parseBoolFlagParam(raw)
+			if !ok {
+				return nil, errf(http.StatusBadRequest, "Параметр domain_only должен быть 0 или 1")
+			}
+			sp.DomainOnly = val
+		}
+		if sp.DomainOnly {
+			if sp.QuickProfile == 5 {
+				return nil, errf(http.StatusBadRequest, "Быстрый подбор только для домена недоступен для UDP-профиля 5 (YouTube + RKN QUIC)")
+			}
+			if sp.QuickProfile < 1 || sp.QuickProfile > 4 {
+				return nil, errf(http.StatusBadRequest, "Режим «только для домена» требует выбора профиля (1..4)")
+			}
+			if strings.TrimSpace(sp.QuickAddress) == "" {
+				return nil, errf(http.StatusBadRequest, "Укажите домен для быстрого подбора")
+			}
+			sp.StopOnFirst = true
+			sp.AddToCustom = true
+		}
+		if raw := strings.ToLower(p.Get("stop_on_first")); raw != "" {
+			val, ok := parseBoolFlagParam(raw)
+			if !ok {
+				return nil, errf(http.StatusBadRequest, "Параметр stop_on_first должен быть 0 или 1")
+			}
+			sp.StopOnFirst = val
+		}
+		if raw := strings.ToLower(p.Get("add_to_custom")); raw != "" {
+			val, ok := parseBoolFlagParam(raw)
+			if !ok {
+				return nil, errf(http.StatusBadRequest, "Параметр add_to_custom должен быть 0 или 1")
+			}
+			sp.AddToCustom = val
+		}
 		if raw := strings.ToLower(p.Get("use_wssize")); raw != "" {
 			val, ok := parseBoolFlagParam(raw)
 			if !ok {
@@ -277,4 +322,109 @@ func (s *Server) supersweepAction(p params) (map[string]any, error) {
 		return map[string]any{"ok": true, "cancelled": true}, nil
 	}
 	return nil, errf(http.StatusBadRequest, "Некорректное действие: "+action)
+}
+
+// ensureDomainRouted проверяет после быстрого подбора домена, попадает ли он
+// в трафик zapret2; при необходимости добавляет в TCP_Custom.txt и перезапускает сервис.
+func (s *Server) ensureDomainRouted(ctx context.Context, rep sweep.Report) (customAdded, restarted bool, notice string) {
+	var target string
+	for _, a := range rep.Applied {
+		if a.Kind == "domain" && strings.TrimSpace(a.Target) != "" {
+			target = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a.Target), "."))
+			break
+		}
+	}
+	if target == "" {
+		return false, false, ""
+	}
+	cfg, _ := s.readConfig()
+	if cfg.FallbackText() == "включен" {
+		return false, false, fmt.Sprintf("Режим Fallback включён: трафик %s уже обрабатывается общим правилом, список TCP_Custom не изменялся.", target)
+	}
+	if cfg.HostlistAuto() {
+		return false, false, fmt.Sprintf("Включён авто-hostlist: ручное добавление %s в TCP_Custom.txt отключено.", target)
+	}
+
+	added, earlyNotice := s.checkOrAddDomainCustom(target, rep.AddToCustom)
+	if !added {
+		return false, false, earlyNotice
+	}
+	restarted = s.restartIfRunning(ctx)
+	if restarted {
+		return true, true, fmt.Sprintf("Домен %s добавлен в TCP_Custom.txt; zapret2 перезапущен.", target)
+	}
+	return true, false, fmt.Sprintf("Домен %s добавлен в TCP_Custom.txt (перезапустите zapret2 для активации правила).", target)
+}
+
+func (s *Server) checkOrAddDomainCustom(target string, addToCustom bool) (added bool, notice string) {
+	s.listMu.Lock()
+	defer s.listMu.Unlock()
+
+	if matchesHostFile(filepath.Join(s.paths.ListsDir, "netrogat.txt"), target) {
+		return false, fmt.Sprintf("Домен %s находится в списке исключений (netrogat.txt): в TCP_Custom.txt не добавлен.", target)
+	}
+	if matchesSubstringFile(filepath.Join(s.paths.ListsDir, "netrogat_substrings.txt"), target) {
+		return false, fmt.Sprintf("Домен %s исключён по подстроке (netrogat_substrings.txt): в TCP_Custom.txt не добавлен.", target)
+	}
+
+	if target == "googlevideo.com" || strings.HasSuffix(target, ".googlevideo.com") ||
+		matchesHostFile(s.paths.GooglevideoHostsFile(), target) {
+		return false, fmt.Sprintf("Домен %s уже покрыт правилом Googlevideo.", target)
+	}
+	for _, listName := range []string{"TCP_RKN_list.txt", "TCP_Custom.txt", "TCP_YT_list.txt", "TCP_Discord.txt"} {
+		if matchesHostFile(filepath.Join(s.paths.ExtraStratsDir, listName), target) {
+			return false, fmt.Sprintf("Домен %s уже покрыт списком %s.", target, listName)
+		}
+	}
+	if matchesSubstringFile(filepath.Join(s.paths.ExtraStratsDir, "TCP_RKN_domains_by_substring.txt"), target) {
+		return false, fmt.Sprintf("Домен %s уже покрыт подстрокой из TCP_RKN_domains_by_substring.txt.", target)
+	}
+
+	if !addToCustom {
+		return false, fmt.Sprintf("Стратегия для %s применена, но домен отсутствует в списках zapret2 (добавьте в TCP_Custom.txt при необходимости).", target)
+	}
+
+	customPath := filepath.Join(s.paths.ExtraStratsDir, "TCP_Custom.txt")
+	lines, err := readListLines(customPath)
+	if err != nil {
+		return false, fmt.Sprintf("Не удалось прочитать TCP_Custom.txt: %v", err)
+	}
+	if !containsEntry(lines, target) {
+		lines = append(lines, target)
+		if err := writeListLines(customPath, lines); err != nil {
+			return false, fmt.Sprintf("Не удалось добавить %s в TCP_Custom.txt: %v", target, err)
+		}
+	}
+	return true, ""
+}
+
+func matchesHostFile(path, target string) bool {
+	lines, err := readListLines(path)
+	if err != nil {
+		return false
+	}
+	for _, entry := range listEntries(lines) {
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(entry, "*."), "."))
+		if host == "" {
+			continue
+		}
+		if target == host || strings.HasSuffix(target, "."+host) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesSubstringFile(path, target string) bool {
+	lines, err := readListLines(path)
+	if err != nil {
+		return false
+	}
+	for _, sub := range listEntries(lines) {
+		s := strings.ToLower(strings.TrimSpace(sub))
+		if s != "" && strings.Contains(target, s) {
+			return true
+		}
+	}
+	return false
 }

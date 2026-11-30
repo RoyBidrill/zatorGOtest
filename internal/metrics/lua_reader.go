@@ -194,15 +194,20 @@ func ReadLuaSnapshot(tmpDir string, now time.Time, luaReady bool, liveAutoLocked
 					count = v
 				}
 			}
+			var lockSource string
+			if len(fields) >= 10 {
+				lockSource = sanitizeToken(fields[9], 16)
+			}
 			out.Domains = append(out.Domains, DPIDomainEvent{
-				TS:       ts,
-				Host:     host,
-				Profile:  prof,
-				Proto:    proto,
-				Strategy: strat,
-				Action:   action,
-				Event:    event,
-				Count:    count,
+				TS:         ts,
+				Host:       host,
+				Profile:    prof,
+				Proto:      proto,
+				Strategy:   strat,
+				Action:     action,
+				Event:      event,
+				Count:      count,
+				LockSource: lockSource,
 			})
 		}
 	}

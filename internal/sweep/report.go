@@ -64,6 +64,12 @@ type Report struct {
 	Phase       string         `json:"phase"`
 	UseWssize   *bool          `json:"use_wssize,omitempty"`
 	RandomOrder bool           `json:"random_order,omitempty"`
+	DomainOnly  bool           `json:"domain_only,omitempty"`
+	StopOnFirst bool           `json:"stop_on_first,omitempty"`
+	AddToCustom bool           `json:"add_to_custom,omitempty"`
+	CustomAdded bool           `json:"custom_added,omitempty"`
+	Restarted   bool           `json:"restarted,omitempty"`
+	Notice      string         `json:"notice,omitempty"`
 	Completed   int            `json:"completed"`
 	Total       int            `json:"total"`
 	Error       string         `json:"error,omitempty"`
@@ -94,7 +100,7 @@ func IdleReport() Report {
 }
 
 var workerLabels = map[string]string{
-	WorkerYT: "YouTube", WorkerGV: "Googlevideo", WorkerDS: "Discord", WorkerRKN: "РКН", WorkerQUIC: "YouTube QUIC",
+	WorkerYT: "YouTube", WorkerGV: "Googlevideo", WorkerDS: "Discord", WorkerRKN: "РКН", WorkerQUIC: "YouTube + RKN QUIC",
 }
 
 var workerProfiles = map[string]int{WorkerYT: 1, WorkerGV: 2, WorkerDS: 4, WorkerRKN: 3, WorkerQUIC: 5}
@@ -176,7 +182,13 @@ func ReadReport(dir string, opts ReportOptions) (Report, error) {
 		Available: true, State: state, Active: active, Source: SourceLive,
 		Started: int64(atoi(status["started"])), Updated: int64(atoi(status["updated"])),
 		Scope: scope, Phase: phase, UseWssize: useWssize, RandomOrder: status["random_order"] == "1",
-		Error: strings.TrimSpace(status["error"]),
+		DomainOnly:  status["domain_only"] == "1",
+		StopOnFirst: status["stop_on_first"] == "1",
+		AddToCustom: status["add_to_custom"] == "1",
+		CustomAdded: status["custom_added"] == "1",
+		Restarted:   status["restarted"] == "1",
+		Notice:      strings.TrimSpace(status["notice"]),
+		Error:       strings.TrimSpace(status["error"]),
 	}
 
 	applied, winners := readApplied(filepath.Join(dir, fileApplied))
@@ -379,6 +391,13 @@ func (r Report) TSV() string {
 		}
 		fmt.Fprintf(&b, "M\t%s\t%s\n", ws, b2s(r.RandomOrder))
 	}
+	if r.DomainOnly || r.StopOnFirst || r.AddToCustom || r.CustomAdded || r.Restarted {
+		fmt.Fprintf(&b, "X\t%s\t%s\t%s\t%s\t%s\n",
+			b2s(r.DomainOnly), b2s(r.StopOnFirst), b2s(r.AddToCustom), b2s(r.CustomAdded), b2s(r.Restarted))
+	}
+	if n := strings.TrimSpace(cleanField(r.Notice)); n != "" {
+		fmt.Fprintf(&b, "T\t%s\n", n)
+	}
 	return b.String()
 }
 
@@ -451,6 +470,18 @@ func readSavedReport(path string) (Report, bool) {
 					rep.UseWssize = &v
 				}
 				rep.RandomOrder = r[2] == "1"
+			}
+		case "X":
+			if len(r) >= 6 {
+				rep.DomainOnly = r[1] == "1"
+				rep.StopOnFirst = r[2] == "1"
+				rep.AddToCustom = r[3] == "1"
+				rep.CustomAdded = r[4] == "1"
+				rep.Restarted = r[5] == "1"
+			}
+		case "T":
+			if len(r) >= 2 {
+				rep.Notice = strings.TrimSpace(r[1])
 			}
 		}
 	}
@@ -531,6 +562,13 @@ func (r Report) CLI() string {
 			ws = b2s(*r.UseWssize)
 		}
 		fmt.Fprintf(&b, "M\t%s\t%s\n", ws, b2s(r.RandomOrder))
+	}
+	if r.DomainOnly || r.StopOnFirst || r.AddToCustom || r.CustomAdded || r.Restarted {
+		fmt.Fprintf(&b, "X\t%s\t%s\t%s\t%s\t%s\n",
+			b2s(r.DomainOnly), b2s(r.StopOnFirst), b2s(r.AddToCustom), b2s(r.CustomAdded), b2s(r.Restarted))
+	}
+	if n := strings.TrimSpace(cleanField(r.Notice)); n != "" {
+		fmt.Fprintf(&b, "T\t%s\n", n)
 	}
 	return b.String()
 }

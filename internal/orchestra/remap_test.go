@@ -63,3 +63,36 @@ func TestRemapLocksSinglePass(t *testing.T) {
 		t.Fatalf("auto_locked = %q, want %q", string(rawAuto), wantAuto)
 	}
 }
+
+func TestRemapLocksCustomDomains(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStore(dir)
+	content := "x.com\ttls\t45\nx.com\tudp\t33\nover.com\tudp\t40\n"
+	if err := os.WriteFile(s.LockedPath(), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rules := []LockRemapRule{
+		{Profile: 3, Proto: ProtoTLS, OldStrategy: 45, NewStrategy: 46},
+		{Profile: 5, Proto: ProtoUDP, OldStrategy: 33, NewStrategy: 34},
+	}
+	maxRules := []LockMaxRule{
+		{Profile: 5, Proto: ProtoUDP, MaxStrategy: 35},
+	}
+	moved, dropped, err := s.RemapLocks(rules, maxRules, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved != 2 || dropped != 1 {
+		t.Fatalf("moved=%d dropped=%d, want moved=2 dropped=1", moved, dropped)
+	}
+	if got, _ := s.GetLock(ScopeDefault, "x.com", "tls"); got != 46 {
+		t.Errorf("x.com tls = %v, want 46", got)
+	}
+	if got, _ := s.GetLock(ScopeDefault, "x.com", "udp"); got != 34 {
+		t.Errorf("x.com udp = %v, want 34", got)
+	}
+	if got, _ := s.GetLock(ScopeDefault, "over.com", "udp"); !got.IsAuto() {
+		t.Errorf("over.com udp = %v, want auto", got)
+	}
+}
