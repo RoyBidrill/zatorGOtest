@@ -3,6 +3,7 @@ package metrics
 import (
 	"bufio"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -87,13 +88,14 @@ func ensureSafeRegularWrite(path string, data []byte, perm os.FileMode) error {
 }
 
 // ReadLuaSnapshot безопасно читает снимок Lua-сборщика из tmpfs.
-func ReadLuaSnapshot(tmpDir string, now time.Time, luaReady bool, liveAutoLocked, backupAutoLocked string) DPISnapshot {
+func ReadLuaSnapshot(tmpDir string, now time.Time, luaReady bool, liveAutoLocked, backupAutoLocked string, clientIPPostNAT bool) DPISnapshot {
 	out := DPISnapshot{
-		LuaReady:   luaReady,
-		Counters:   map[string]uint64{},
-		Profiles:   []DPIProfileStat{},
-		Domains:    []DPIDomainEvent{},
-		AutoLocked: countAutoLockedStats(liveAutoLocked, backupAutoLocked),
+		LuaReady:        luaReady,
+		ClientIPPostNAT: clientIPPostNAT,
+		Counters:        map[string]uint64{},
+		Profiles:        []DPIProfileStat{},
+		Domains:         []DPIDomainEvent{},
+		AutoLocked:      countAutoLockedStats(liveAutoLocked, backupAutoLocked),
 	}
 	if tmpDir == "" {
 		return out
@@ -198,16 +200,26 @@ func ReadLuaSnapshot(tmpDir string, now time.Time, luaReady bool, liveAutoLocked
 			if len(fields) >= 10 {
 				lockSource = sanitizeToken(fields[9], 16)
 			}
+			var clientIP string
+			if len(fields) >= 11 {
+				clientIP = sanitizeClientIP(fields[10], clientIPPostNAT)
+			}
+			var clientScope string
+			if len(fields) >= 12 {
+				clientScope = sanitizeClientScope(fields[11])
+			}
 			out.Domains = append(out.Domains, DPIDomainEvent{
-				TS:         ts,
-				Host:       host,
-				Profile:    prof,
-				Proto:      proto,
-				Strategy:   strat,
-				Action:     action,
-				Event:      event,
-				Count:      count,
-				LockSource: lockSource,
+				TS:          ts,
+				Host:        host,
+				Profile:     prof,
+				Proto:       proto,
+				Strategy:    strat,
+				Action:      action,
+				Event:       event,
+				Count:       count,
+				LockSource:  lockSource,
+				ClientIP:    clientIP,
+				ClientScope: clientScope,
 			})
 		}
 	}
@@ -273,6 +285,31 @@ func sanitizeToken(s string, maxLen int) string {
 		}
 	}
 	return b.String()
+}
+
+func sanitizeClientIP(raw string, postNAT bool) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil || addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() {
+		return ""
+	}
+	addr = addr.Unmap()
+	if postNAT && addr.Is4() {
+		return ""
+	}
+	return addr.String()
+}
+
+func sanitizeClientScope(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if !strings.HasPrefix(s, "mark:") {
+		return ""
+	}
+	idText := strings.TrimPrefix(s, "mark:")
+	n, err := strconv.ParseUint(idText, 10, 32)
+	if err != nil || n == 0 || idText != strconv.FormatUint(n, 10) {
+		return ""
+	}
+	return "mark:" + idText
 }
 
 func minInt(a, b int) int {

@@ -23,13 +23,14 @@ type Settings struct {
 
 // CollectOptions задаёт внешний контекст текущего среза метрик.
 type CollectOptions struct {
-	Iface         string
-	WAN           string
-	LAN           string
-	QNum          int
-	LuaReady      bool
-	ZapretRunning bool
-	TouchLease    bool
+	Iface           string
+	WAN             string
+	LAN             string
+	QNum            int
+	LuaReady        bool
+	ZapretRunning   bool
+	TouchLease      bool
+	ClientIPPostNAT bool
 }
 
 // Snapshot — единый ответ GET /api/metrics.
@@ -157,15 +158,16 @@ type HistoryPoint struct {
 
 // DPISnapshot объединяет Lua-счётчики, активность профилей и ленту доменов.
 type DPISnapshot struct {
-	Available  bool               `json:"available"`
-	LuaReady   bool               `json:"lua_ready"`
-	Stale      bool               `json:"stale"`
-	UpdatedAt  int64              `json:"updated_at"`
-	LastSNI    string             `json:"last_sni"`
-	Counters   map[string]uint64  `json:"counters"`
-	Profiles   []DPIProfileStat   `json:"profiles"`
-	Domains    []DPIDomainEvent   `json:"domains"`
-	AutoLocked AutoLockedStats    `json:"auto_locked"`
+	Available       bool               `json:"available"`
+	LuaReady        bool               `json:"lua_ready"`
+	Stale           bool               `json:"stale"`
+	UpdatedAt       int64              `json:"updated_at"`
+	LastSNI         string             `json:"last_sni"`
+	ClientIPPostNAT bool               `json:"client_ip_postnat,omitempty"`
+	Counters        map[string]uint64  `json:"counters"`
+	Profiles        []DPIProfileStat   `json:"profiles"`
+	Domains         []DPIDomainEvent   `json:"domains"`
+	AutoLocked      AutoLockedStats    `json:"auto_locked"`
 }
 
 // DPIProfileStat описывает активность одного профиля обхода.
@@ -179,15 +181,17 @@ type DPIProfileStat struct {
 
 // DPIDomainEvent — запись о недавнем обработанном домене.
 type DPIDomainEvent struct {
-	TS         int64  `json:"ts"`
-	Host       string `json:"host"`
-	Profile    int    `json:"profile"`
-	Proto      string `json:"proto"`
-	Strategy   int    `json:"strategy"`
-	Action     string `json:"action"` // desync|excluded|disabled|auto
-	Event      string `json:"event"`  // ok|rst_drop|stall|tls_alert|h2_err|block_page|dpi_stub
-	Count      uint64 `json:"count,omitempty"`
-	LockSource string `json:"lock_source,omitempty"`
+	TS          int64  `json:"ts"`
+	Host        string `json:"host"`
+	Profile     int    `json:"profile"`
+	Proto       string `json:"proto"`
+	Strategy    int    `json:"strategy"`
+	Action      string `json:"action"` // desync|excluded|disabled|auto
+	Event       string `json:"event"`  // ok|rst_drop|stall|tls_alert|h2_err|block_page|dpi_stub
+	Count       uint64 `json:"count,omitempty"`
+	LockSource  string `json:"lock_source,omitempty"`
+	ClientIP    string `json:"client_ip,omitempty"`
+	ClientScope string `json:"client_scope,omitempty"`
 }
 
 // AutoLockedStats отражает количество записей в auto_locked.tsv.

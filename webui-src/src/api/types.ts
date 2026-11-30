@@ -559,6 +559,8 @@ export interface MetricsDPIDomainEvent {
   event: 'ok' | 'rst_drop' | 'stall' | 'tls_alert' | 'h2_err' | 'block_page' | 'dpi_stub' | string
   count?: number
   lock_source?: 'domain' | 'pop' | 'profile' | 'auto' | 'default' | string
+  client_ip?: string
+  client_scope?: string
 }
 
 export interface MetricsAutoLockedStats {
@@ -572,6 +574,7 @@ export interface MetricsDPISnapshot {
   stale: boolean
   updated_at: number
   last_sni: string
+  client_ip_postnat?: boolean
   counters: Record<string, number>
   profiles: MetricsDPIProfileStat[]
   domains: MetricsDPIDomainEvent[]

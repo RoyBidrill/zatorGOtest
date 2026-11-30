@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -213,5 +214,74 @@ func TestMetricsAndLoginConcurrent(t *testing.T) {
 	t.Setenv(paths.EnvZapretRoot, e.app.Paths.ZapretRoot)
 	if _, err := app.Load(); err != nil {
 		t.Fatalf("zator.json corrupted after concurrent writes: %v", err)
+	}
+}
+
+func TestMetricsClientIPAndPostNATModes(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("Z2R_METRICS_TMPDIR", tmpDir)
+	e := newEnv(t, envOpts{})
+	e.app.Config.AuthEnabled = false
+
+	resp, _ := e.post("/api/settings", "setting", "metrics", "mode", "full", "bg_history", "0")
+	wantStatus(t, resp, http.StatusOK)
+
+	nowSec := time.Now().Unix()
+	tsv := strings.Join([]string{
+		fmt.Sprintf("# v=1 ts=%d seq=1", nowSec),
+		fmt.Sprintf("d\t%d\texample.com\t3\ttls\t5\tdesync\tok\t1\tauto\t192.168.1.50\tmark:2", nowSec),
+		fmt.Sprintf("d\t%d\tv6.example.com\t1\ttls\t3\tdesync\tok\t1\tprofile\t2001:db8::5\tmark:4", nowSec),
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "snapshot.tsv"), []byte(tsv), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	setCfg := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(e.app.Paths.ZapretConfig, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. FWTYPE=iptables -> оба IP и scope видны, client_ip_postnat отсутствует/false.
+	setCfg("FWTYPE=iptables\nNFQWS2_OPT=\"\n--lua-init=@/opt/zator/lua/metrics-tap.lua\n--new\n\"\n")
+	resp, snap := e.get("/api/metrics")
+	wantStatus(t, resp, http.StatusOK)
+	dpi := snap["dpi"].(map[string]any)
+	if v, exists := dpi["client_ip_postnat"]; exists && v == true {
+		t.Fatalf("iptables must not set client_ip_postnat=true: %v", dpi)
+	}
+	doms := dpi["domains"].([]any)
+	if d0 := doms[0].(map[string]any); d0["client_ip"] != "192.168.1.50" || d0["client_scope"] != "mark:2" {
+		t.Fatalf("iptables domain[0] = %v", d0)
+	}
+
+	// 2. FWTYPE=nftables (POSTNAT по умолчанию = 1), в том числе на быстром кэшированном вызове (<800ms).
+	setCfg("FWTYPE=nftables\nNFQWS2_OPT=\"\n--lua-init=@/opt/zator/lua/metrics-tap.lua\n--new\n\"\n")
+	resp, snap = e.get("/api/metrics")
+	wantStatus(t, resp, http.StatusOK)
+	dpi = snap["dpi"].(map[string]any)
+	if dpi["client_ip_postnat"] != true {
+		t.Fatalf("nftables default must set client_ip_postnat=true: %v", dpi)
+	}
+	doms = dpi["domains"].([]any)
+	if d0 := doms[0].(map[string]any); d0["client_ip"] != nil || d0["client_scope"] != "mark:2" {
+		t.Fatalf("nftables postnat must strip IPv4 and keep scope: %v", d0)
+	}
+	if d1 := doms[1].(map[string]any); d1["client_ip"] != "2001:db8::5" || d1["client_scope"] != "mark:4" {
+		t.Fatalf("nftables postnat must preserve IPv6 and scope: %v", d1)
+	}
+
+	// 3. FWTYPE=nftables + POSTNAT=0 -> pre-NAT, IPv4 виден.
+	setCfg("FWTYPE=nftables\nPOSTNAT=0\nNFQWS2_OPT=\"\n--lua-init=@/opt/zator/lua/metrics-tap.lua\n--new\n\"\n")
+	resp, snap = e.get("/api/metrics")
+	wantStatus(t, resp, http.StatusOK)
+	dpi = snap["dpi"].(map[string]any)
+	if v, exists := dpi["client_ip_postnat"]; exists && v == true {
+		t.Fatalf("nftables POSTNAT=0 must not set client_ip_postnat=true: %v", dpi)
+	}
+	doms = dpi["domains"].([]any)
+	if d0 := doms[0].(map[string]any); d0["client_ip"] != "192.168.1.50" || d0["client_scope"] != "mark:2" {
+		t.Fatalf("nftables POSTNAT=0 domain[0] = %v", d0)
 	}
 }

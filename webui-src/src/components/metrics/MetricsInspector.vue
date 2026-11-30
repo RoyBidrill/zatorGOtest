@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { domains, serviceAction } from '../../api/endpoints'
-import type { MetricsDPIDomainEvent, MetricsDPIProfileStat } from '../../api/types'
+import { domains, fetchClientScopes, serviceAction } from '../../api/endpoints'
+import type { ClientScopeMapping, MetricsDPIDomainEvent, MetricsDPIProfileStat } from '../../api/types'
 import { isProfileDisabled } from '../../gating'
 import {
   displayedDomains,
@@ -20,10 +20,12 @@ import {
   switchMetricsMode,
   toggleDomainsPause,
 } from '../../stores/metrics'
-import { modeSettings } from '../../stores/settings'
-import { authRequired, refreshAll, scope, status, statusCheck, statusCheckAt, statusCheckRan } from '../../stores/status'
+import { ifacesSettings, modeSettings } from '../../stores/settings'
+import { authRequired, refreshAll, scope, scopes, status, statusCheck, statusCheckAt, statusCheckRan } from '../../stores/status'
 import { restartSuffix, showToast } from '../../stores/toast'
 import Icon from '../ui/Icon.vue'
+import ClientScopeModal from './ClientScopeModal.vue'
+import RowActionsMenu from './RowActionsMenu.vue'
 
 type InspectorTab = 'domains' | 'dpi' | 'resources'
 
@@ -37,11 +39,53 @@ const domainsPage = ref(1)
 const domainsPageSize = ref(15)
 const rowBusy = ref('')
 
+const clientMappings = ref<ClientScopeMapping[]>([])
+const clientMaxScope = ref(255)
+const menuFrozenDomains = ref<MetricsDPIDomainEvent[] | null>(null)
+const activeMenuRow = ref<(MetricsDPIDomainEvent & { count: number }) | null>(null)
+const activeMenuAnchor = ref<HTMLElement | null>(null)
+const scopeModalOpen = ref(false)
+const scopeModalIP = ref('')
+const scopeModalActive = ref('')
+
+const menuOpen = computed(() => Boolean(activeMenuRow.value && activeMenuAnchor.value))
+
+async function loadClientMappings() {
+  try {
+    const data = await fetchClientScopes()
+    clientMappings.value = data.mappings || []
+    if (data.max_scope && data.max_scope > 0) {
+      clientMaxScope.value = data.max_scope
+    }
+  } catch {
+    // список client scopes необязателен для старых сборок
+  }
+}
+
+onMounted(() => {
+  if (effectiveMetricsMode.value === 'full') {
+    void loadClientMappings()
+  }
+})
+
 watch(effectiveMetricsMode, (next, prev) => {
   if (next === prev) return
+  if (next === 'full') {
+    void loadClientMappings()
+  } else {
+    closeRowMenu()
+  }
   if (activeTab.value === 'resources') return
   activeTab.value = next === 'full' ? 'domains' : 'dpi'
 })
+
+watch([activeTab, domainsCollapsed], ([tab, collapsed]) => {
+  if (tab !== 'domains' || collapsed) {
+    closeRowMenu()
+  }
+})
+
+onBeforeUnmount(closeRowMenu)
 
 const snap = computed(() => metricsSnapshot.value)
 const dpi = computed(() => snap.value?.dpi)
@@ -97,13 +141,191 @@ function sweepDomain(row: MetricsDPIDomainEvent) {
   })
 }
 
+const tableSourceDomains = computed(() => menuFrozenDomains.value ?? displayedDomains.value)
+
+const mappingByIP = computed(() => {
+  const map = new Map<string, string>()
+  for (const item of clientMappings.value) {
+    if (item.ip && item.scope) {
+      map.set(item.ip.toLowerCase(), item.scope)
+    }
+  }
+  return map
+})
+
+const routerOwnIPs = computed(() => {
+  const set = new Set<string>()
+  for (const inf of ifacesSettings.value?.available || []) {
+    for (const raw of inf.addrs || []) {
+      const ip = raw.split('/')[0].trim().toLowerCase()
+      if (ip) set.add(ip)
+    }
+  }
+  return set
+})
+
+const effectiveMaxScope = computed(() => Number(scopes.value?.max_scope || clientMaxScope.value || 255))
+
+const existingMarkScopes = computed(() => {
+  const set = new Set<string>()
+  for (const s of scopes.value?.scopes || []) {
+    if (/^mark:\d+$/.test(s)) set.add(s)
+  }
+  for (const m of clientMappings.value) {
+    if (/^mark:\d+$/.test(m.scope)) set.add(m.scope)
+  }
+  return Array.from(set).sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)))
+})
+
+function isIPv6(ip?: string): boolean {
+  return Boolean(ip && ip.includes(':'))
+}
+
+function isRouterOrSpecialIP(ip?: string): boolean {
+  if (!ip) return false
+  const low = ip.toLowerCase()
+  if (low.startsWith('127.') || low === '::1') return true
+  if (low.startsWith('169.254.') || low.startsWith('fe80:')) return true
+  return routerOwnIPs.value.has(low)
+}
+
+function clientMappedScope(ip?: string): string {
+  return ip ? (mappingByIP.value.get(ip.toLowerCase()) || '') : ''
+}
+
+function rowClientBadge(row: MetricsDPIDomainEvent): { label: string; cls: string; title: string } | null {
+  if (row.client_scope) {
+    return {
+      label: row.client_scope,
+      cls: 'is-info',
+      title: 'Активный Client Scope (fwmark пакета)',
+    }
+  }
+  const mapped = clientMappedScope(row.client_ip)
+  if (!mapped) return null
+  if (scopes.value?.enabled) {
+    return {
+      label: mapped,
+      cls: '',
+      title: 'Назначено в client_scope.tsv',
+    }
+  }
+  return {
+    label: mapped,
+    cls: 'is-warn',
+    title: 'Назначено в client_scope.tsv, но Client scopes сейчас выключены',
+  }
+}
+
+function clientScopeEligibility(row: MetricsDPIDomainEvent): { allowed: boolean; reason: string } {
+  if (!row.client_ip) {
+    return {
+      allowed: false,
+      reason: dpi.value?.client_ip_postnat
+        ? 'Недоступно в режиме post-NAT (nftables)'
+        : 'IP клиента не определён',
+    }
+  }
+  if (isRouterOrSpecialIP(row.client_ip)) {
+    return {
+      allowed: false,
+      reason: 'Трафик роутера (не LAN-клиент)',
+    }
+  }
+  if (isIPv6(row.client_ip) && status.value?.fwtype === 'iptables') {
+    return {
+      allowed: false,
+      reason: 'IPv6 в Client Scopes требует nftables',
+    }
+  }
+  return { allowed: true, reason: '' }
+}
+
+const activeMenuClientScope = computed(() => {
+  const row = activeMenuRow.value
+  if (!row) return ''
+  return row.client_scope || clientMappedScope(row.client_ip)
+})
+
+const activeMenuScopeEligibility = computed(() => {
+  const row = activeMenuRow.value
+  if (!row) return { allowed: false, reason: '' }
+  return clientScopeEligibility(row)
+})
+
+function openRowMenu(row: MetricsDPIDomainEvent & { count: number }, event: MouseEvent) {
+  const trigger = event.currentTarget as HTMLElement | null
+  if (!trigger) return
+  if (menuOpen.value && activeMenuAnchor.value === trigger) {
+    closeRowMenu()
+    return
+  }
+  menuFrozenDomains.value = [...displayedDomains.value]
+  activeMenuRow.value = { ...row }
+  activeMenuAnchor.value = trigger
+}
+
+function closeRowMenu() {
+  activeMenuRow.value = null
+  activeMenuAnchor.value = null
+  menuFrozenDomains.value = null
+}
+
+function filterByClient(ip: string) {
+  closeRowMenu()
+  searchQuery.value = ip
+  domainsPage.value = 1
+}
+
+async function copyClientIP(ip: string) {
+  closeRowMenu()
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(ip)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = ip
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const copied = document.execCommand('copy')
+      document.body.removeChild(ta)
+      if (!copied) throw new Error('copy failed')
+    }
+    showToast(`IP ${ip} скопирован`, 'info')
+  } catch {
+    showToast('Не удалось скопировать IP в буфер обмена', 'error')
+  }
+}
+
+function openClientScopeModal(row: MetricsDPIDomainEvent) {
+  closeRowMenu()
+  if (!row.client_ip) return
+  scopeModalIP.value = row.client_ip
+  scopeModalActive.value = row.client_scope || ''
+  scopeModalOpen.value = true
+}
+
+function onClientScopeSaved() {
+  void loadClientMappings()
+  void refreshAll().catch(() => {})
+  void pollMetricsNow()
+}
+
+function isRowBusy(row: MetricsDPIDomainEvent): boolean {
+  const cur = rowBusy.value
+  if (!cur) return false
+  return cur === `netrogat:${row.host}` || cur === `custom_rkn:${row.host}` || cur === `check:${row.host}`
+}
+
 const availableProfileIds = computed(() => {
   const ids = new Set<number>()
   for (const p of status.value?.profiles || []) {
     const pid = Number(p.profile)
     if (Number.isFinite(pid) && pid > 0) ids.add(pid)
   }
-  for (const d of displayedDomains.value) {
+  for (const d of tableSourceDomains.value) {
     if (d.profile > 0) ids.add(d.profile)
   }
   return Array.from(ids).sort((a, b) => a - b)
@@ -114,8 +336,8 @@ const filteredDomains = computed(() => {
   const pf = profileFilter.value
   const ef = eventFilter.value
   const out: Array<MetricsDPIDomainEvent & { count: number }> = []
-  for (const row of displayedDomains.value) {
-    if (q && !row.host.toLowerCase().includes(q)) continue
+  for (const row of tableSourceDomains.value) {
+    if (q && !row.host.toLowerCase().includes(q) && !(row.client_ip || '').toLowerCase().includes(q)) continue
     if (pf !== 'all' && String(row.profile) !== pf) continue
     if (ef !== 'all' && row.event !== ef && row.action !== ef) continue
     const n = row.count && row.count > 0 ? row.count : 1
@@ -123,6 +345,8 @@ const filteredDomains = computed(() => {
     if (
       prev &&
       prev.host === row.host &&
+      (prev.client_ip || '') === (row.client_ip || '') &&
+      (prev.client_scope || '') === (row.client_scope || '') &&
       prev.profile === row.profile &&
       prev.proto === row.proto &&
       prev.strategy === row.strategy &&
@@ -419,7 +643,7 @@ async function checkHost(host: string) {
         <div v-if="!authRequired" class="notice-banner is-warn">
           <div>
             <strong>Авторизация WebUI отключена</strong>
-            <p>Список последних посещённых доменов виден без пароля всем в локальной сети.</p>
+            <p>Лента последних посещённых доменов и IP-адреса устройств видны без пароля всем в локальной сети.</p>
           </div>
           <router-link class="text-button" to="/settings/system">Настройки</router-link>
         </div>
@@ -446,8 +670,8 @@ async function checkHost(host: string) {
             <input
               v-model="searchQuery"
               type="search"
-              placeholder="Фильтр по домену..."
-              aria-label="Фильтр по домену"
+              placeholder="Поиск по домену или IP..."
+              aria-label="Поиск по домену или IP"
             >
           </div>
           <select v-model="profileFilter" aria-label="Фильтр по профилю">
@@ -499,6 +723,7 @@ async function checkHost(host: string) {
                 <tr>
                   <th>Время</th>
                   <th>Домен</th>
+                  <th>Клиент</th>
                   <th>Профиль</th>
                   <th>Прото</th>
                   <th>Страт.</th>
@@ -507,7 +732,7 @@ async function checkHost(host: string) {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(row, idx) in paginatedDomains" :key="`${row.ts}-${row.host}-${safeDomainsPage}-${idx}`">
+                <tr v-for="(row, idx) in paginatedDomains" :key="`${row.ts}-${row.host}-${row.client_ip || ''}-${safeDomainsPage}-${idx}`">
                   <td class="mono muted-cell">{{ formatRelativeTime(row.ts, snap?.ts) }}</td>
                   <td class="mono host-cell">
                     <span class="host-wrap">
@@ -517,6 +742,32 @@ async function checkHost(host: string) {
                         class="chip mono host-count"
                         :title="`Повторов подряд: ${row.count}`"
                       >×{{ row.count }}</span>
+                    </span>
+                  </td>
+                  <td class="client-cell">
+                    <span class="client-wrap">
+                      <span
+                        v-if="row.client_ip"
+                        class="mono client-ip"
+                        :title="row.client_ip"
+                      >{{ row.client_ip }}</span>
+                      <span
+                        v-else-if="dpi?.client_ip_postnat"
+                        class="chip source-chip"
+                        title="В режиме nftables POSTNAT=1 IPv4-пакеты перехватываются после NAT, поэтому LAN IP недоступен"
+                      >post-NAT</span>
+                      <span v-else class="mono muted-cell">—</span>
+                      <span
+                        v-if="row.client_ip && isRouterOrSpecialIP(row.client_ip)"
+                        class="chip source-chip"
+                        title="Трафик с самого роутера (OUTPUT)"
+                      >роутер</span>
+                      <span
+                        v-if="rowClientBadge(row)"
+                        class="chip source-chip"
+                        :class="rowClientBadge(row)!.cls"
+                        :title="rowClientBadge(row)!.title"
+                      >{{ rowClientBadge(row)!.label }}</span>
                     </span>
                   </td>
                   <td class="mono">{{ row.profile ? `P${row.profile}` : '—' }}</td>
@@ -536,55 +787,27 @@ async function checkHost(host: string) {
                     <span class="chip mono" :class="eventBadge(row).cls">{{ eventBadge(row).label }}</span>
                   </td>
                   <td class="col-actions">
-                    <div class="row-actions">
-                      <button
-                        type="button"
-                        class="ghost compact-btn"
-                        title="Добавить в исключения (netrogat)"
-                        :disabled="Boolean(rowBusy)"
-                        :class="{ 'is-busy': rowBusy === `netrogat:${row.host}` }"
-                        @click="addHost('netrogat', row.host)"
-                      >
-                        + Исключ.
-                      </button>
-                      <button
-                        type="button"
-                        class="ghost compact-btn"
-                        :title="hostlistAuto ? 'Autohostlist включён — добавит вручную в custom_rkn' : 'Добавить в custom_rkn'"
-                        :disabled="Boolean(rowBusy)"
-                        :class="{ 'is-busy': rowBusy === `custom_rkn:${row.host}` }"
-                        @click="addHost('custom_rkn', row.host)"
-                      >
-                        + RKN
-                      </button>
-                      <button
-                        type="button"
-                        class="ghost compact-btn"
-                        :disabled="Boolean(rowBusy)"
-                        :class="{ 'is-busy': rowBusy === `check:${row.host}` }"
-                        @click="checkHost(row.host)"
-                      >
-                        Проверить
-                      </button>
-                      <button
-                        v-if="row.proto !== 'udp'"
-                        type="button"
-                        class="ghost compact-btn"
-                        title="Быстрый подбор персональной стратегии для домена"
-                        :disabled="Boolean(rowBusy)"
-                        @click="sweepDomain(row)"
-                      >
-                        Подобрать
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      class="ghost icon-btn row-menu-trigger"
+                      :class="{ 'is-busy': isRowBusy(row) }"
+                      :disabled="Boolean(rowBusy)"
+                      :aria-label="`Действия для ${row.host}`"
+                      title="Действия"
+                      aria-haspopup="menu"
+                      :aria-expanded="menuOpen && activeMenuRow?.host === row.host && activeMenuRow?.ts === row.ts && (activeMenuRow?.client_ip || '') === (row.client_ip || '')"
+                      @click="openRowMenu(row, $event)"
+                    >
+                      <Icon v-if="!isRowBusy(row)" name="more" class="icon-sm" />
+                    </button>
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
           <div v-else class="empty-state">
-            <strong>{{ displayedDomains.length ? 'Нет совпадений по фильтру' : 'Пока нет зафиксированных доменов' }}</strong>
-            <p>{{ displayedDomains.length ? 'Сбросьте строку поиска или фильтр профиля.' : 'Новые HTTPS/QUIC-соединения появятся здесь автоматически.' }}</p>
+            <strong>{{ tableSourceDomains.length ? 'Нет совпадений по фильтру' : 'Пока нет зафиксированных доменов' }}</strong>
+            <p>{{ tableSourceDomains.length ? 'Сбросьте строку поиска или фильтр профиля.' : 'Новые HTTPS/QUIC-соединения появятся здесь автоматически.' }}</p>
           </div>
 
           <div v-if="filteredDomains.length" class="domains-pager">
@@ -818,6 +1041,38 @@ async function checkHost(host: string) {
         </div>
       </div>
     </div>
+
+    <RowActionsMenu
+      :open="menuOpen"
+      :anchor-el="activeMenuAnchor"
+      :row="activeMenuRow"
+      :client-scope-label="activeMenuClientScope"
+      :can-add-client-scope="activeMenuScopeEligibility.allowed"
+      :client-scope-disabled-reason="activeMenuScopeEligibility.reason"
+      :hostlist-auto="hostlistAuto"
+      :busy="Boolean(rowBusy)"
+      :is-post-nat-row="Boolean(dpi?.client_ip_postnat && !activeMenuRow?.client_ip)"
+      @close="closeRowMenu"
+      @add-netrogat="(h) => { closeRowMenu(); void addHost('netrogat', h) }"
+      @add-rkn="(h) => { closeRowMenu(); void addHost('custom_rkn', h) }"
+      @check-host="(h) => { closeRowMenu(); void checkHost(h) }"
+      @sweep-domain="(r) => { closeRowMenu(); sweepDomain(r) }"
+      @open-client-scope="openClientScopeModal"
+      @filter-client="filterByClient"
+      @copy-ip="copyClientIP"
+    />
+
+    <ClientScopeModal
+      :open="scopeModalOpen"
+      :ip="scopeModalIP"
+      :current-scope="clientMappedScope(scopeModalIP)"
+      :active-scope="scopeModalActive"
+      :existing-scopes="existingMarkScopes"
+      :max-scope="effectiveMaxScope"
+      :scopes-enabled="Boolean(scopes?.enabled)"
+      @close="scopeModalOpen = false"
+      @saved="onClientScopeSaved"
+    />
   </section>
 </template>
 
@@ -960,6 +1215,24 @@ async function checkHost(host: string) {
   max-width: 18rem;
 }
 
+.client-cell {
+  max-width: 14rem;
+}
+
+.client-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  max-width: 100%;
+}
+
+.client-ip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
 .host-wrap {
   display: inline-flex;
   align-items: center;
@@ -997,13 +1270,12 @@ async function checkHost(host: string) {
 
 .col-actions {
   text-align: right;
+  width: 1%;
 }
 
-.row-actions {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 0.28rem;
+.row-menu-trigger {
+  min-width: 1.9rem;
+  min-height: 1.9rem;
 }
 
 .dpi-summary-bar {

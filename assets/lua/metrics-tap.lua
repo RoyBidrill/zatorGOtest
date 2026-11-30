@@ -47,6 +47,55 @@ local function m_sanitize_tok(s, maxlen)
   return s
 end
 
+local function m_sanitize_ip(s)
+  if type(s) ~= "string" or s == "" then return nil end
+  s = string.lower(s):gsub("[^0-9a-f:.]", "")
+  if #s > 45 then s = s:sub(1, 45) end
+  if s == "" or (not s:find(".", 1, true) and not s:find(":", 1, true)) then
+    return nil
+  end
+  return s
+end
+
+local function m_sanitize_scope(s)
+  if type(s) ~= "string" or #s > 16 then return "" end
+  local id = s:match("^mark:(%d+)$")
+  if not id then return "" end
+  local num = tonumber(id)
+  if not num or num < 1 then return "" end
+  return "mark:" .. id
+end
+
+local function m_extract_client_ip(desync)
+  if type(desync) ~= "table" then return "" end
+  local track = desync.track
+  local track_state = type(track) == "table" and track.lua_state
+  if type(track_state) == "table" and type(track_state.z2r_m_client_ip) == "string" and track_state.z2r_m_client_ip ~= "" then
+    return track_state.z2r_m_client_ip
+  end
+  -- On incoming packets (e.g. rst_guard), ip_src is the remote server, not the LAN client.
+  if desync.outgoing == false then return "" end
+  if type(desync.dis) ~= "table" or type(ntop) ~= "function" then return "" end
+  local raw = (desync.dis.ip and desync.dis.ip.ip_src) or (desync.dis.ip6 and desync.dis.ip6.ip6_src)
+  if type(raw) ~= "string" or raw == "" then return "" end
+  local ok, ip = pcall(ntop, raw)
+  if not ok then return "" end
+  local clean = m_sanitize_ip(ip)
+  if not clean then return "" end
+  if type(track) == "table" then
+    track.lua_state = track.lua_state or {}
+    track.lua_state.z2r_m_client_ip = clean
+  end
+  return clean
+end
+
+local function m_extract_scope(desync)
+  if type(desync) ~= "table" or type(desync.track) ~= "table" then return "" end
+  local track_state = desync.track.lua_state
+  if type(track_state) ~= "table" then return "" end
+  return m_sanitize_scope(track_state.client_scope)
+end
+
 local function m_reset_state()
   local m = Z2R_METRICS
   m.dirty = false
@@ -147,7 +196,9 @@ local function m_flush(now)
         rec.action or "desync", "\t",
         rec.event or "ok", "\t",
         tostring(rec.count or 1), "\t",
-        rec.source or "", "\n")
+        rec.source or "", "\t",
+        rec.client_ip or "", "\t",
+        rec.scope or "", "\n")
     end
   end
 
@@ -231,9 +282,24 @@ local function m_domain_impl(desync, host, profile, proto, strategy, action, eve
     return
   end
 
+  local client_ip = m_extract_client_ip(desync)
+  local client_scope = m_extract_scope(desync)
+
   if logged and logged.host == clean_host then
+    local changed = false
+    if (logged.client_ip or "") == "" and client_ip ~= "" then
+      logged.client_ip = client_ip
+      changed = true
+    end
+    if (logged.scope or "") == "" and client_scope ~= "" then
+      logged.scope = client_scope
+      changed = true
+    end
     if evt ~= "ok" and logged.event ~= evt then
       logged.event = evt
+      changed = true
+    end
+    if changed then
       logged.ts = now
       m.dirty = true
       m_flush(now)
@@ -247,7 +313,9 @@ local function m_domain_impl(desync, host, profile, proto, strategy, action, eve
   local prev = m.ring_count > 0 and m.ring[m.ring_head] or nil
   if prev and prev.host == clean_host and prev.profile == pnum and prev.proto == pr_str
       and prev.strategy == strat and prev.action == act and prev.event == evt
-      and (prev.source or "") == src then
+      and (prev.source or "") == src
+      and (prev.client_ip or "") == client_ip
+      and (prev.scope or "") == client_scope then
     prev.count = (prev.count or 1) + 1
     prev.ts = now
     if desync and desync.track then
@@ -274,6 +342,8 @@ local function m_domain_impl(desync, host, profile, proto, strategy, action, eve
   rec.event = evt
   rec.count = 1
   rec.source = src
+  rec.client_ip = client_ip
+  rec.scope = client_scope
 
   m.ring_head = idx
   if m.ring_count < Z2R_M_RING_MAX then

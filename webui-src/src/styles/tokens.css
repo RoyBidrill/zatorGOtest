@@ -75,6 +75,7 @@ html[data-theme="light"] {
   --z-topbar: 20;
   --z-rail: 25;
   --z-tabbar: 30;
+  --z-dropdown: 35;
   --z-toast: 40;
   --z-modal: 50;
 }

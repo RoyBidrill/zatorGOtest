@@ -73,6 +73,18 @@ func (s *Server) metricsSettingsPayload(cfg *config.Config) metrics.Settings {
 	return s.metrics.Settings(s.metricsLuaReady(cfg))
 }
 
+func metricsClientIPPostNAT(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(cfg.FWType()), "nftables") {
+		return false
+	}
+	v, ok := cfg.Get("POSTNAT")
+	v = strings.TrimSpace(strings.Trim(strings.TrimSpace(v), `"'`))
+	return !(ok && v == "0")
+}
+
 // GET /api/metrics (/cgi-bin/metrics.cgi) — единый срез системных, сетевых и DPI-метрик.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, p params) {
 	if !requireMethod(w, r, http.MethodGet) {
@@ -91,13 +103,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, p params)
 	}
 	touchLease := p.Get("lease") != "0"
 	snap := s.metrics.Collect(r.Context(), metrics.CollectOptions{
-		Iface:         iface,
-		WAN:           wan,
-		LAN:           lan,
-		QNum:          s.metricsQNum(cfg),
-		LuaReady:      s.metricsLuaReady(cfg),
-		ZapretRunning: s.zapretRunning(r.Context()),
-		TouchLease:    touchLease,
+		Iface:           iface,
+		WAN:             wan,
+		LAN:             lan,
+		QNum:            s.metricsQNum(cfg),
+		LuaReady:        s.metricsLuaReady(cfg),
+		ZapretRunning:   s.zapretRunning(r.Context()),
+		TouchLease:      touchLease,
+		ClientIPPostNAT: metricsClientIPPostNAT(cfg),
 	})
 	writeJSON(w, http.StatusOK, snap)
 }

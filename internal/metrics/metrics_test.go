@@ -253,7 +253,7 @@ func TestLuaReaderRejectsSymlinkAndRespectsLimit(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	got := ReadLuaSnapshot(tmpDir, time.Unix(1700000001, 0), true, "", "")
+	got := ReadLuaSnapshot(tmpDir, time.Unix(1700000001, 0), true, "", "", false)
 	if got.Available {
 		t.Fatalf("symlink snapshot must be rejected: %+v", got)
 	}
@@ -312,7 +312,7 @@ func TestReadLuaSnapshotLockSource(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmpDir, luaSnapFile), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := ReadLuaSnapshot(tmpDir, now, true, "", "")
+	got := ReadLuaSnapshot(tmpDir, now, true, "", "", false)
 	if !got.Available || len(got.Domains) != 6 {
 		t.Fatalf("unexpected domains: %+v", got.Domains)
 	}
@@ -321,6 +321,69 @@ func TestReadLuaSnapshotLockSource(t *testing.T) {
 		if got.Domains[i].LockSource != want {
 			t.Errorf("domain[%d] (%s) LockSource = %q, want %q", i, got.Domains[i].Host, got.Domains[i].LockSource, want)
 		}
+	}
+}
+
+func TestReadLuaSnapshotClientIPAndScope(t *testing.T) {
+	tmpDir := t.TempDir()
+	now := time.Unix(1700000000, 0)
+	content := strings.Join([]string{
+		"# v=1 ts=1700000000 seq=2",
+		"d\t1700000000\tlegacy8.example\t3\ttls\t5\tdesync\tok",
+		"d\t1700000000\tlegacy9.example\t3\ttls\t5\tdesync\tok\t2",
+		"d\t1700000000\tlegacy10.example\t3\ttls\t5\tdesync\tok\t1\tdomain",
+		"d\t1700000000\tipv4.example\t3\ttls\t1\tdesync\tok\t1\tauto\t192.168.1.42\tmark:3",
+		"d\t1700000000\tipv6.example\t1\ttls\t4\tdesync\tok\t2\tprofile\t2001:0DB8:0000:0000::0001\tmark:12",
+		"d\t1700000000\tmapped.example\t3\ttls\t2\tdesync\tok\t1\tdefault\t::ffff:192.168.1.77\tmark:0",
+		"d\t1700000000\tgarbage.example\t3\ttls\t2\tdesync\tok\t1\tdefault\t999.999.1.1;evil\tmark:01",
+		"d\t1700000000\tzero.example\t3\ttls\t2\tdesync\tok\t1\tdefault\t0.0.0.0\tdefault",
+		"d\t1700000000\tmcast.example\t3\ttls\t2\tdesync\tok\t1\tdefault\t224.0.0.1\tmark:abc",
+		"d\t1700000000\tzone.example\t3\ttls\t2\tdesync\tok\t1\tdefault\tfe80::1%eth0\tmark:4",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, luaSnapFile), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ReadLuaSnapshot(tmpDir, now, true, "", "", false)
+	if !got.Available || got.ClientIPPostNAT || len(got.Domains) != 10 {
+		t.Fatalf("unexpected snapshot: available=%v postnat=%v len=%d", got.Available, got.ClientIPPostNAT, len(got.Domains))
+	}
+	cases := []struct {
+		idx       int
+		wantIP    string
+		wantScope string
+	}{
+		{0, "", ""},
+		{1, "", ""},
+		{2, "", ""},
+		{3, "192.168.1.42", "mark:3"},
+		{4, "2001:db8::1", "mark:12"},
+		{5, "192.168.1.77", ""},
+		{6, "", ""},
+		{7, "", ""},
+		{8, "", ""},
+		{9, "", "mark:4"},
+	}
+	for _, tc := range cases {
+		d := got.Domains[tc.idx]
+		if d.ClientIP != tc.wantIP || d.ClientScope != tc.wantScope {
+			t.Errorf("domain[%d] (%s): got ip=%q scope=%q, want ip=%q scope=%q",
+				tc.idx, d.Host, d.ClientIP, d.ClientScope, tc.wantIP, tc.wantScope)
+		}
+	}
+
+	gotPostNAT := ReadLuaSnapshot(tmpDir, now, true, "", "", true)
+	if !gotPostNAT.ClientIPPostNAT {
+		t.Fatalf("expected ClientIPPostNAT=true")
+	}
+	if gotPostNAT.Domains[3].ClientIP != "" || gotPostNAT.Domains[3].ClientScope != "mark:3" {
+		t.Errorf("postNAT must strip IPv4 while keeping scope: %+v", gotPostNAT.Domains[3])
+	}
+	if gotPostNAT.Domains[4].ClientIP != "2001:db8::1" || gotPostNAT.Domains[4].ClientScope != "mark:12" {
+		t.Errorf("postNAT must preserve IPv6 and scope: %+v", gotPostNAT.Domains[4])
+	}
+	if gotPostNAT.Domains[5].ClientIP != "" {
+		t.Errorf("postNAT must strip unmapped IPv4-in-IPv6: %+v", gotPostNAT.Domains[5])
 	}
 }
 

@@ -374,7 +374,7 @@ func (m *Manager) Collect(ctx context.Context, opts CollectOptions) Snapshot {
 	if m.lastSnap != nil && !m.lastSample.IsZero() && now.Sub(m.lastSample) < minSampleStep {
 		snap := m.cloneSnapWithSelection(*m.lastSnap, opts.Iface)
 		if m.effectiveMode == ModeFull {
-			dpi := ReadLuaSnapshot(m.paths.MetricsTmpDir(), now, opts.LuaReady, m.liveAutoLocked, m.backupAutoLocked)
+			dpi := ReadLuaSnapshot(m.paths.MetricsTmpDir(), now, opts.LuaReady, m.liveAutoLocked, m.backupAutoLocked, opts.ClientIPPostNAT)
 			snap.DPI = &dpi
 		}
 		return snap
@@ -504,7 +504,7 @@ func (m *Manager) sampleLocked(ctx context.Context, now time.Time, opts CollectO
 
 	// 8. DPI (full mode)
 	if m.effectiveMode == ModeFull {
-		dpi := ReadLuaSnapshot(m.paths.MetricsTmpDir(), now, opts.LuaReady, m.liveAutoLocked, m.backupAutoLocked)
+		dpi := ReadLuaSnapshot(m.paths.MetricsTmpDir(), now, opts.LuaReady, m.liveAutoLocked, m.backupAutoLocked, opts.ClientIPPostNAT)
 		snap.DPI = &dpi
 	}
 
