@@ -48,6 +48,7 @@ const usage = `zator — управление zapret2 через Web UI
   blobs       свои блобы (list|add|edit|delete|apply)
   sni         управление SNI-пулом и наборами (status|pin|pool-set|pool-custom|pool-clear|policy|set-write|set-delete)
   h3-curl     управление curl HTTP/3 для Профиля 5 (status|install|update|remove)
+  ifaces      интерфейсы WAN/LAN и Keenetic bind-fix (status|redetect|set|bindfix)
   install     установить zator (каталоги, Web UI, конфигурация)
   update      обновить ресурсы и бинарник с GitHub (-force — всегда скачать)
   uninstall   удалить runtime (-y); --purge сносит весь каталог
@@ -106,6 +107,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdSNI(rest, stdout, stderr)
 	case "h3-curl":
 		return cmdH3Curl(rest, stdout, stderr)
+	case "ifaces":
+		return cmdIfaces(rest, stdout, stderr)
 	case "install":
 		return cmdInstall(rest, stdout, stderr)
 	case "update":
@@ -609,6 +612,10 @@ func cmdUpdate(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "офлайн: установлено файлов %d\n", ar.Installed)
 		}
 		if *mode != deploy.ModeConfig {
+			_, _ = a.SyncKeeneticInit()
+			if a.Platform.IsKeeneticFamily() {
+				_, _, _ = a.ApplyDetectedIfaces()
+			}
 			if err := a.VerifyAfterUpdate(); err != nil {
 				fmt.Fprintf(stderr, "post-update verify: %v\n", err)
 				rollback()
@@ -637,6 +644,10 @@ func cmdUpdate(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout)
 		if *mode != deploy.ModeConfig {
+			_, _ = a.SyncKeeneticInit()
+			if a.Platform.IsKeeneticFamily() {
+				_, _, _ = a.ApplyDetectedIfaces()
+			}
 			if err := a.VerifyAfterUpdate(); err != nil {
 				fmt.Fprintf(stderr, "post-update verify: %v\n", err)
 				rollback()

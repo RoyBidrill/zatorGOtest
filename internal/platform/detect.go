@@ -119,6 +119,11 @@ func (p Platform) String() string {
 	return string(p.Kind) + "/" + hw + "/" + string(p.Arch) + "/" + string(p.InitSystem) + "/" + string(p.FWType)
 }
 
+// IsKeeneticFamily сообщает, что платформа — Keenetic или Netcraze под Entware.
+func (p Platform) IsKeeneticFamily() bool {
+	return p.Kind == KindEntware && (p.Hardware == HardwareKeenetic || p.Hardware == HardwareNetcraze)
+}
+
 // Detector читает файлы платформы относительно Root (для тестов; в продакшене "/").
 type Detector struct {
 	Root   string

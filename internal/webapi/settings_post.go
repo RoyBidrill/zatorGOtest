@@ -48,6 +48,8 @@ func init() {
 		"ifaces":            (*Server).postIfaces,
 		"iface":             (*Server).postIfaces,
 		"interfaces":        (*Server).postIfaces,
+		"keenetic_bindfix":  (*Server).postKeeneticBindfix,
+		"bindfix":           (*Server).postKeeneticBindfix,
 		"config_raw":        (*Server).postConfigRaw,
 		"config":            (*Server).postConfigRaw,
 		"update_apply":      (*Server).postUpdateApply,

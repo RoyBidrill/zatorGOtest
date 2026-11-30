@@ -323,3 +323,82 @@ func TestReadLuaSnapshotLockSource(t *testing.T) {
 		}
 	}
 }
+
+func TestManagerMultiWANAndAnomaly(t *testing.T) {
+	root := t.TempDir()
+	procRoot := filepath.Join(root, "proc")
+	sysRoot := filepath.Join(root, "sys")
+	t.Setenv("Z2R_METRICS_TMPDIR", filepath.Join(root, "z2r-metrics"))
+
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("proc/meminfo", "MemTotal: 524288 kB\nMemAvailable: 262144 kB\n")
+	mustWrite("proc/loadavg", "0.10 0.10 0.10 1/50 100\n")
+	mustWrite("proc/stat", "cpu  100 0 50 800 20 10 20 0\ncpu0 100 0 50 800 20 10 20 0\nbtime 1700000000\n")
+	mustWrite("proc/net/dev",
+		"Inter-|   Receive                                                |  Transmit\n"+
+			" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"+
+			"  ppp0: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n"+
+			"  ppp1: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n")
+	mustWrite("sys/class/net/ppp0/operstate", "up\n")
+	mustWrite("sys/class/net/ppp1/operstate", "up\n")
+	mustWrite("proc/net/netfilter/nfnetlink_queue", "  300    200     0 2 65535     0     0    1000  1\n")
+
+	now := time.Unix(1700001000, 0)
+	mgr := NewManager(Config{
+		Paths:        paths.New(filepath.Join(root, "zator"), filepath.Join(root, "zapret2")),
+		Platform:     platform.Platform{Arch: platform.ArchARM64},
+		Mode:         ModeBasic,
+		ProcRoot:     procRoot,
+		SysRoot:      sysRoot,
+		Now:          func() time.Time { return now },
+		Statfs:       func(string) (uint64, uint64, bool) { return 64 << 20, 128 << 20, true },
+		ReadMemLimit: func() int64 { return 64 << 20 },
+	})
+	defer mgr.Close()
+
+	opts := CollectOptions{WAN: "ppp0 ppp1", LAN: "br0", QNum: 300, ZapretRunning: true}
+	_ = mgr.Collect(context.Background(), opts)
+
+	step := func(ppp1Rx uint64) Snapshot {
+		now = now.Add(time.Second)
+		mustWrite("proc/net/dev", fmt.Sprintf(
+			"Inter-|   Receive                                                |  Transmit\n"+
+				" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"+
+				"  ppp0: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n"+
+				"  ppp1: %d 100 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n", ppp1Rx))
+		return mgr.Collect(context.Background(), opts)
+	}
+
+	_ = step(513000)
+	snap := step(1025000)
+	if len(snap.Network.WANs) != 2 || snap.Network.WANs[0] != "ppp0" || snap.Network.WANs[1] != "ppp1" {
+		t.Fatalf("Network.WANs = %v, want [ppp0 ppp1]", snap.Network.WANs)
+	}
+	kinds := map[string]string{}
+	for _, inf := range snap.Network.Interfaces {
+		kinds[inf.Name] = inf.Kind
+	}
+	if kinds["ppp0"] != "wan" || kinds["ppp1"] != "wan" {
+		t.Fatalf("both ppp0 and ppp1 must have kind=wan: %+v", kinds)
+	}
+	foundAnomaly := false
+	for _, a := range snap.Anomalies {
+		if a.Code == "wan_no_nfq" {
+			foundAnomaly = true
+			break
+		}
+	}
+	if !foundAnomaly {
+		t.Fatalf("expected wan_no_nfq anomaly when traffic is on second WAN ppp1: %+v", snap.Anomalies)
+	}
+}

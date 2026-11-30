@@ -402,13 +402,33 @@ export interface IfaceInfo {
   kind?: string
 }
 
+export interface KeeneticBindfixStatus {
+  mode: 'auto' | '1' | '0' | string
+  effective: boolean
+  reason?: string
+  wan_count?: number
+  pbr_rules?: boolean
+  keenetic?: boolean
+}
+
 export interface IfacesSettings {
   wan?: string
   lan?: string
   wan6?: string
-  suggested?: { wan?: string; lan?: string; source?: string }
+  wan_list?: string[]
+  wan6_list?: string[]
+  suggested?: {
+    wan?: string
+    wan6?: string
+    lan?: string
+    wan_list?: string[]
+    wan6_list?: string[]
+    source?: string
+  }
   available?: IfaceInfo[]
   needs_autodetect?: boolean
+  keenetic?: boolean
+  bindfix?: KeeneticBindfixStatus
 }
 
 export type MetricsMode = '' | 'off' | 'basic' | 'full'
@@ -475,6 +495,7 @@ export interface MetricsNetworkStats {
   available: boolean
   selected: string
   wan: string
+  wans?: string[]
   lan: string
   interfaces: MetricsIfaceStat[]
 }

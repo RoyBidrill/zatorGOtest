@@ -605,6 +605,7 @@ func (m *Manager) resolveNfqws2PIDLocked(ctx context.Context) int {
 func (m *Manager) readNetworkLocked(dtSec float64, opts CollectOptions) NetworkStats {
 	out := NetworkStats{
 		WAN:        firstToken(opts.WAN),
+		WANs:       strings.Fields(opts.WAN),
 		LAN:        firstToken(opts.LAN),
 		Interfaces: []IfaceStat{},
 	}
@@ -804,10 +805,19 @@ func (m *Manager) computeAnomaliesLocked(snap Snapshot, opts CollectOptions, dtS
 		})
 	}
 	var wanTraffic float64
+	wanMatched := false
 	for _, inf := range snap.Network.Interfaces {
-		if inf.Name == snap.Network.WAN || (snap.Network.WAN == "" && inf.Kind == "wan") {
-			wanTraffic = inf.RxBps + inf.TxBps
-			break
+		if inf.Kind == "wan" {
+			wanTraffic += inf.RxBps + inf.TxBps
+			wanMatched = true
+		}
+	}
+	if !wanMatched && snap.Network.WAN != "" {
+		for _, inf := range snap.Network.Interfaces {
+			if inf.Name == snap.Network.WAN {
+				wanTraffic += inf.RxBps + inf.TxBps
+				break
+			}
 		}
 	}
 	if opts.ZapretRunning && wanTraffic > 128*1024 && snap.NFQueue.Available && snap.NFQueue.Pps == 0 && dtSec > 0 {

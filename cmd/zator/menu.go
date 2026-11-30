@@ -1019,12 +1019,16 @@ func menuSettings(r *bufio.Reader, out, errw io.Writer) int {
 			fmt.Fprintf(out, "    недоступно: %v\n", e)
 		}
 	}
+	fmt.Fprintf(out, " %d. Интерфейсы WAN/LAN и Keenetic bind-fix\n", len(settings)+1)
 	fmt.Fprintln(out, " 0. Назад")
 	raw, e := menuRead(r, out, "Номер настройки для переключения: ")
 	if e != nil || raw == "0" {
 		return menuBack
 	}
 	n, e := strconv.Atoi(raw)
+	if e == nil && n == len(settings)+1 {
+		return menuPage(out, errw, "Интерфейсы WAN / LAN", func() int { return menuIfaces(r, out, errw) })
+	}
 	if e != nil || n < 1 || n > len(settings) {
 		fmt.Fprintln(errw, "Некорректный номер.")
 		return 1

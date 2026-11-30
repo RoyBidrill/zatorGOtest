@@ -729,6 +729,7 @@ var smartVars = []string{
 	"FWTYPE", "FLOWOFFLOAD", "MODE_FILTER",
 	"CLIENT_SCOPE_ENABLE", "CLIENT_SCOPE_MARK_MASK", "CLIENT_SCOPE_MARK_SHIFT", "CLIENT_SCOPE_MARK_MAX",
 	"CLIENT_SCOPE_CHAIN", "CLIENT_SCOPE_TABLE",
+	"POLICY_NAME", "POLICY_MARK", "POLICY_EXCLUDE",
 }
 
 var wssizeSmartVars = []string{
@@ -997,6 +998,16 @@ func (m *Manager) smartApply(oldPath, livePath string) ([]string, error) {
 			return nil, err
 		}
 		applied = append(applied, name)
+	}
+	if raw, ok := old.GetRaw(config.KeeneticBindfixVar); ok {
+		if val, _ := old.Get(config.KeeneticBindfixVar); strings.TrimSpace(val) != "" {
+			if cur, has := live.GetRaw(config.KeeneticBindfixVar); !has || cur != raw {
+				if err := live.Set(config.KeeneticBindfixVar, raw); err != nil {
+					return nil, err
+				}
+				applied = append(applied, config.KeeneticBindfixVar)
+			}
+		}
 	}
 	liveText := live.String()
 	if strings.Contains(liveText, "wssize_ramp") || strings.Contains(liveText, "Z2R_WSSIZE_RAMP_") {

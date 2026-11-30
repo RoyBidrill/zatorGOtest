@@ -145,7 +145,7 @@ function installCompact() {
       </button>
     </div>
     <div v-else-if="zapretReleasesState === 'idle'" class="actions">
-      <button type="button" class="secondary-button compact-btn" :disabled="busyActive" @click="loadZapretReleases(false)">
+      <button type="button" class="compact-btn" :disabled="busyActive" @click="loadZapretReleases(false)">
         Загрузить версии
       </button>
     </div>
@@ -161,16 +161,17 @@ function installCompact() {
       <span v-else class="chip">не определена</span>
     </div>
 
-    <p class="panel-d">
-      Установлено:
-      <strong>{{ installedVersion ? (installedVersion === 'self-built' ? 'self-built' : `v${installedVersion}`) : '-' }}</strong>
-      <template v-if="installedSource"> · {{ zapretBranchLabel(installedSource) }}</template>
-      <template v-if="installedArch"> · <code>{{ installedArch }}</code></template>
-      <template v-if="zapretReleases?.embedded"> · openwrt-embedded</template>
-      <span v-if="latestForInstalledBranch" class="chip on zapret-inline-badge">
+    <div class="zapret-status-bar">
+      <div class="zapret-status-items">
+        <span class="zapret-kv">Версия <strong>{{ installedVersion ? (installedVersion === 'self-built' ? 'self-built' : `v${installedVersion}`) : '-' }}</strong></span>
+        <span v-if="installedSource" class="zapret-kv">Ветка <span>{{ zapretBranchLabel(installedSource) }}</span></span>
+        <span v-if="installedArch" class="zapret-kv">Архитектура <code>{{ installedArch }}</code></span>
+        <span v-if="zapretReleases?.embedded" class="chip">openwrt-embedded</span>
+      </div>
+      <span v-if="latestForInstalledBranch" class="chip on">
         Доступна v{{ latestForInstalledBranch }}
       </span>
-    </p>
+    </div>
 
     <div class="zapret-toolbar">
       <div class="seg-group" role="tablist" aria-label="Ветка zapret2">
@@ -277,7 +278,36 @@ function installCompact() {
   min-width: 0;
   font-size: 0.78rem;
 }
-.zapret-inline-badge { margin-left: 0.45rem; }
+.zapret-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.58rem 0.8rem;
+  margin-bottom: 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.zapret-status-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.8rem;
+  min-width: 0;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.zapret-kv {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.zapret-kv strong {
+  color: var(--ink);
+  font-family: var(--font-mono);
+}
 .zapret-toolbar {
   display: flex;
   flex-wrap: wrap;

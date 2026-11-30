@@ -2,7 +2,7 @@ import { api, downloadBlob, formBody } from './client'
 import type {
   ApplyResult, BackupsPayload, BlockcheckInstallResult, BlockcheckStartPayload, BlockcheckStatus, CheckPayload,
   ClientScopeMappingsPayload, DomainsImportResult, DomainsListPayload,
-  FallbackSettings, IfacesSettings, LockResult, MetricsSettings, MetricsSnapshot, ModeSettingData, PortInfo, PortsSettings, ProfileInfo, ProviderSettings,
+  FallbackSettings, IfacesSettings, KeeneticBindfixStatus, LockResult, MetricsSettings, MetricsSnapshot, ModeSettingData, PortInfo, PortsSettings, ProfileInfo, ProviderSettings,
   ScopesPayload, StatePayload, StatusPayload, TlsBlobSettings, UdpGamesSettings, UpdateCheckResult,
   WgBlobSettings, WgStateSettings, Recommendations, SupersweepPayload, TelemetrySettings, WssizeRampSettings,
 } from './types'
@@ -118,6 +118,7 @@ export const fetchSetting = {
   update_check: () => api<UpdateCheckResult>('/api/settings?setting=update_check'),
   wssize_ramp: () => api<WssizeRampSettings>('/api/settings?setting=wssize_ramp'),
   ifaces: () => api<IfacesSettings>('/api/settings?setting=ifaces'),
+  keenetic_bindfix: () => api<KeeneticBindfixStatus>('/api/settings?setting=keenetic_bindfix'),
 }
 
 export const registerStrategy = (opts: {
@@ -215,11 +216,20 @@ export const applySetting = {
   wssize_refresh_ips: () =>
     api<ApplyResult & { ipv4_status?: string; ipv4_count?: number; ipv4_generated?: string; ipv4_error?: string; sni_hosts_added?: number; sni_resolved_ips?: number; local_ips?: number }>(
       '/api/settings', formBody({ setting: 'wssize_ramp', refresh_ips: '1' })),
-  ifaces: (opts: { lan: string; wan: string } | { action: 'redetect' }) =>
-    api<ApplyResult & IfacesSettings>('/api/settings',
-      formBody('action' in opts
-        ? { setting: 'ifaces', action: opts.action }
-        : { setting: 'ifaces', action: 'set', lan: opts.lan, wan: opts.wan })),
+  ifaces: (opts: { lan: string; wan: string; wan6?: string; wan6_clear?: boolean } | { action: 'redetect' }) => {
+    if ('action' in opts) {
+      return api<ApplyResult & IfacesSettings>('/api/settings', formBody({ setting: 'ifaces', action: opts.action }))
+    }
+    const payload: Record<string, string> = { setting: 'ifaces', action: 'set', lan: opts.lan, wan: opts.wan }
+    if (opts.wan6 !== undefined && opts.wan6 !== '') {
+      payload.wan6 = opts.wan6
+    } else if (opts.wan6_clear) {
+      payload.wan6_clear = '1'
+    }
+    return api<ApplyResult & IfacesSettings>('/api/settings', formBody(payload))
+  },
+  keenetic_bindfix: (value: 'auto' | '1' | '0') =>
+    api<ApplyResult & KeeneticBindfixStatus>('/api/settings', formBody({ setting: 'keenetic_bindfix', value })),
   metrics: (opts: { mode?: string; interval_sec?: number; bg_history?: boolean }) => {
     const body: Record<string, string> = { setting: 'metrics' }
     if (opts.mode !== undefined) body.mode = opts.mode

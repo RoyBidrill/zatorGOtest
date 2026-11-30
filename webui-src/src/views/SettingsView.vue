@@ -55,14 +55,15 @@ const settingGroups = [
 ]
 
 const modes = [
-  { key: 'auto_mode', post: 'auto_mode_state', title: 'Авторотация TCP/HTTP', field: 'enabled' as const },
-  { key: 'hostlist', post: 'hostlist_state', title: 'Autohostlist', field: 'auto' as const },
-  { key: 'fallback', post: 'fallback_state', title: 'Безразборный режим', field: 'enabled' as const, fromFallback: true },
-  { key: 'udp-games', post: 'udp_games_state', title: 'UDP Games 1026-65531', field: 'enabled' as const, fromUdp: true },
-  { key: 'dns_desync', post: 'dns_desync_state', title: 'Антиспуф DNS (весь UDP/53)', field: 'enabled' as const },
-  { key: 'rst_guard', post: 'rst_guard_state', title: 'RST guard', field: 'enabled' as const },
-  { key: 'reasm', post: 'reasm_state', title: 'reasm-disable', field: 'enabled' as const },
+  { key: 'auto_mode', post: 'auto_mode_state', title: 'Авторотация TCP/HTTP', desc: 'Автоматический подбор рабочей стратегии', field: 'enabled' as const },
+  { key: 'hostlist', post: 'hostlist_state', title: 'Autohostlist', desc: 'Автоматическое пополнение списка доменов', field: 'auto' as const },
+  { key: 'fallback', post: 'fallback_state', title: 'Безразборный режим', desc: 'Применять обход ко всему трафику', field: 'enabled' as const, fromFallback: true },
+  { key: 'udp-games', post: 'udp_games_state', title: 'UDP Games 1026-65531', desc: 'Обход игровых UDP-портов', field: 'enabled' as const, fromUdp: true },
+  { key: 'dns_desync', post: 'dns_desync_state', title: 'Антиспуф DNS (весь UDP/53)', desc: 'Защита DNS-запросов по UDP/53', field: 'enabled' as const },
+  { key: 'rst_guard', post: 'rst_guard_state', title: 'RST guard', desc: 'Фильтрация поддельных TCP RST', field: 'enabled' as const },
+  { key: 'reasm', post: 'reasm_state', title: 'reasm-disable', desc: 'Отключение дефрагментации в nfqws2', field: 'enabled' as const },
 ]
+const activeModesCount = computed(() => modes.filter((m) => !!modeOn(m)).length)
 
 const fw = ref(status.value?.fwtype || 'iptables')
 const offload = ref(status.value?.flowoffload || 'donttouch')
@@ -75,18 +76,84 @@ const fwDirty = computed(() => Boolean(status.value?.fwtype && fw.value !== stat
 const offloadDirty = computed(() => Boolean(status.value?.flowoffload && offload.value !== status.value.flowoffload))
 
 const ifaceWan = ref('')
+const ifaceWan6 = ref('')
 const ifaceLan = ref('')
+const bindfixMode = ref<'auto' | '1' | '0'>('auto')
+
+function normTokens(v: string): string {
+  return v.trim().split(/\s+/).filter(Boolean).join(' ')
+}
+
 watch(ifacesSettings, (i) => {
   if (!i) return
   ifaceWan.value = i.wan || i.suggested?.wan || ''
+  ifaceWan6.value = i.wan6 || ''
   ifaceLan.value = i.lan || i.suggested?.lan || ''
+  const m = i.bindfix?.mode
+  bindfixMode.value = m === '0' || m === '1' ? m : 'auto'
 }, { immediate: true })
 
-const ifaceOptions = computed(() => {
+const wanTokens = computed(() =>
+  ifaceWan.value.trim().split(/\s+/).filter(Boolean),
+)
+
+function toggleWanToken(name: string) {
+  const tokens = [...wanTokens.value]
+  const idx = tokens.indexOf(name)
+  if (idx >= 0) {
+    tokens.splice(idx, 1)
+  } else {
+    tokens.push(name)
+  }
+  ifaceWan.value = tokens.join(' ')
+}
+
+function clearWan6() {
+  ifaceWan6.value = ''
+}
+
+const ifacesDirty = computed(() => {
+  const cur = ifacesSettings.value
+  if (!cur) return false
+  return normTokens(ifaceWan.value) !== normTokens(cur.wan || '') ||
+    ifaceLan.value.trim() !== (cur.lan || '').trim() ||
+    normTokens(ifaceWan6.value) !== normTokens(cur.wan6 || '')
+})
+
+const bindfixDirty = computed(() => {
+  const cur = ifacesSettings.value?.bindfix
+  if (!cur) return false
+  const saved = cur.mode === '0' || cur.mode === '1' ? cur.mode : 'auto'
+  return bindfixMode.value !== saved
+})
+
+const wanChipOptions = computed(() => {
   const list = ifacesSettings.value?.available || []
-  const names = list.map((x) => x.name)
-  for (const extra of [ifaceWan.value, ifaceLan.value, ifacesSettings.value?.suggested?.wan, ifacesSettings.value?.suggested?.lan]) {
-    if (extra && !names.includes(extra)) names.push(extra)
+  const selected = new Set(wanTokens.value)
+  const rank = (k?: string) => (k === 'wan_candidate' ? 0 : k === 'other' ? 1 : 2)
+  const hasNonLan = list.some((x) => x.kind !== 'lan_candidate')
+
+  const ordered = [...list]
+    .filter((x) => x.kind !== 'lan_candidate' || selected.has(x.name) || !hasNonLan)
+    .sort((a, b) => rank(a.kind) - rank(b.kind) || a.name.localeCompare(b.name))
+
+  const seen = new Set(ordered.map((x) => x.name))
+  for (const extra of [...wanTokens.value, ...(ifacesSettings.value?.suggested?.wan_list || [])]) {
+    if (extra && !seen.has(extra)) {
+      seen.add(extra)
+      ordered.push({ name: extra, kind: 'other', up: true })
+    }
+  }
+  return ordered
+})
+
+const lanSelectOptions = computed(() => {
+  const list = ifacesSettings.value?.available || []
+  const lanFirst = list.filter((x) => x.kind === 'lan_candidate').map((x) => x.name)
+  const rest = list.filter((x) => x.kind !== 'lan_candidate').map((x) => x.name)
+  const names: string[] = []
+  for (const cand of [...lanFirst, ...rest, ifaceLan.value.trim(), ifacesSettings.value?.suggested?.lan?.trim() || '']) {
+    if (cand && !names.includes(cand)) names.push(cand)
   }
   return names
 })
@@ -100,6 +167,12 @@ watch(wgBlobSettings, (w) => {
   wgBlob.value = w.current_blob || ''
   wgRepeats.value = Number(w.current_repeats || 2)
 }, { immediate: true })
+const wgDirty = computed(() => {
+  if (!wgStateSettings.value && !wgBlobSettings.value) return false
+  return wgOn.value !== !!wgStateSettings.value?.enabled ||
+    wgBlob.value !== (wgBlobSettings.value?.current_blob || '') ||
+    Number(wgRepeats.value) !== Number(wgBlobSettings.value?.current_repeats || 2)
+})
 
 const portProto = ref<'tcp' | 'udp'>('tcp')
 const portValue = ref('')
@@ -115,6 +188,7 @@ const providerDraftSaved = computed(() => {
   const parts = String(provider.value?.provider || '').split(' - ')
   return providerName.value.trim() === (parts[0] || '') && providerCity.value.trim() === parts.slice(1).join(' - ')
 })
+const providerDirty = computed(() => !providerDraftSaved.value)
 const recommendationProfiles = computed(() => Object.entries(recommendations.value?.profiles || {}))
 watch(provider, (p) => {
   const raw = String(p?.provider || '')
@@ -139,10 +213,23 @@ watch(scopes, (s) => {
   if (s.shift != null) scopeForm.shift = String(s.shift)
   if (s.max_scope != null) scopeForm.max = String(s.max_scope)
 }, { immediate: true })
+const scopeDirty = computed(() => {
+  const s = scopes.value
+  if (!s) return false
+  return scopeForm.enable !== !!s.enabled ||
+    String(scopeForm.mask).trim() !== String(s.mask ?? '0xff00').trim() ||
+    String(scopeForm.shift).trim() !== String(s.shift ?? '8').trim() ||
+    String(scopeForm.max).trim() !== String(s.max_scope ?? '255').trim()
+})
 
 const configText = ref('')
+const configSavedText = ref('')
 const configPath = ref('')
 const configLoaded = ref(false)
+const configDirty = computed(() => configLoaded.value && configText.value !== configSavedText.value)
+const configLinesCount = computed(() => (configText.value ? configText.value.split('\n').length : 0))
+function resetConfigDraft() { configText.value = configSavedText.value }
+
 const errors = ref({ available: false, content: '', path: '', lines: 0, suppressed_conntrack: 0 })
 const wssizeOn = ref(false)
 const wssizeMode = ref<WssizeRampSettings['mode']>('full')
@@ -153,6 +240,38 @@ watch(wssizeRampSettings, (w) => {
   wssizeMode.value = w.mode
   wssizeScale.value = w.scale
 }, { immediate: true })
+const wssizeDirty = computed(() => {
+  const w = wssizeRampSettings.value
+  if (!w) return false
+  return wssizeOn.value !== !!w.enabled ||
+    wssizeMode.value !== w.mode ||
+    Number(wssizeScale.value) !== Number(w.scale)
+})
+
+function formatBytes(bytes?: number): string {
+  const n = Number(bytes || 0)
+  if (n <= 0) return '0 Б'
+  if (n < 1024) return `${n} Б`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} КБ`
+  return `${(n / (1024 * 1024)).toFixed(1)} МБ`
+}
+
+const updateStatusMeta = computed(() => {
+  if (updateCheckState.value === 'checking') return { chipClass: 'is-info', label: 'проверка...' }
+  if (updateCheckState.value === 'error') return { chipClass: 'is-bad', label: 'ошибка' }
+  if (updateCheckState.value === 'success') {
+    return updateCheckResult.value?.update_available
+      ? { chipClass: 'is-ok', label: 'есть обновление' }
+      : { chipClass: '', label: 'актуально' }
+  }
+  return { chipClass: '', label: 'не проверено' }
+})
+
+function tabAlert(groupKey: string): string {
+  if (groupKey === 'network' && ifacesSettings.value?.needs_autodetect) return '!'
+  if (groupKey === 'system' && updateCheckResult.value?.update_available) return '↑'
+  return ''
+}
 
 const portList = computed(() => {
   const info = ports.value?.[portProto.value]
@@ -359,6 +478,7 @@ async function loadConfig() {
       const data = await api<{ content?: string; path?: string; error?: string }>('/api/settings?setting=config_raw')
       if (data.error) throw new Error(data.error)
       configText.value = data.content || ''
+      configSavedText.value = configText.value
       configPath.value = data.path || ''
       configLoaded.value = true
     })
@@ -378,6 +498,7 @@ async function saveConfig() {
     await withBusy('cfg-save', async () => {
       announceRestart()
       await api('/api/settings', formBody({ setting: 'config_raw', value: configText.value }))
+      configSavedText.value = configText.value
       showToast('Конфиг сохранён')
     })
   } catch (e) {
@@ -457,15 +578,21 @@ async function refreshWssizeIps() {
 }
 
 async function saveIfaces() {
-  if (!ifaceWan.value.trim() || !ifaceLan.value.trim()) {
+  const wan = normTokens(ifaceWan.value)
+  const wan6 = normTokens(ifaceWan6.value)
+  const lan = ifaceLan.value.trim()
+  if (!wan || !lan) {
     showToast('Укажите WAN и LAN', 'error')
     return
   }
   try {
     await withBusy('ifaces', async () => {
       announceRestart()
-      const res = await applySetting.ifaces({ lan: ifaceLan.value.trim(), wan: ifaceWan.value.trim() })
-      showToast(`Интерфейсы: LAN=${ifaceLan.value}, WAN=${ifaceWan.value}.${restartSuffix(res)}`)
+      const res = await applySetting.ifaces(
+        wan6 ? { lan, wan, wan6 } : { lan, wan, wan6_clear: true },
+      )
+      const w6Suffix = wan6 ? `, WAN6=${wan6}` : ''
+      showToast(`Интерфейсы: LAN=${lan}, WAN=${wan}${w6Suffix}.${restartSuffix(res)}`)
       await refreshIfacesSettings()
       await refreshAll()
     })
@@ -479,7 +606,22 @@ async function redetectIfaces() {
     await withBusy('ifaces-auto', async () => {
       announceRestart()
       const res = await applySetting.ifaces({ action: 'redetect' })
-      showToast(`Автоопределение: LAN=${res.lan || '-'}, WAN=${res.wan || '-'}.${restartSuffix(res)}`)
+      const w6Suffix = res.wan6 ? `, WAN6=${res.wan6}` : ''
+      showToast(`Автоопределение: LAN=${res.lan || '-'}, WAN=${res.wan || '-'}${w6Suffix}.${restartSuffix(res)}`)
+      await refreshIfacesSettings()
+      await refreshAll()
+    })
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  }
+}
+
+async function saveBindfix() {
+  try {
+    await withBusy('ifaces-bindfix', async () => {
+      announceRestart()
+      const res = await applySetting.keenetic_bindfix(bindfixMode.value)
+      showToast(`Keenetic bind-fix: режим=${res.mode} (${res.effective ? 'вкл' : 'выкл'}).${restartSuffix(res)}`)
       await refreshIfacesSettings()
       await refreshAll()
     })
@@ -700,18 +842,21 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="tabs-bar" role="tablist" aria-label="Категории настроек">
-      <button
-        v-for="group in settingGroups"
-        :key="group.key"
-        type="button"
-        role="tab"
-        :aria-selected="activeCategory === group.key"
-        class="tab-pill"
-        :class="{ active: activeCategory === group.key }"
-        @click="goSection(group.first)"
-      >
-        {{ group.title }}
-      </button>
+        <button
+          v-for="group in settingGroups"
+          :key="group.key"
+          type="button"
+          role="tab"
+          :aria-selected="activeCategory === group.key"
+          class="tab-pill"
+          :class="{ active: activeCategory === group.key }"
+          @click="goSection(group.first)"
+        >
+          <span>{{ group.title }}</span>
+          <span v-if="tabAlert(group.key)" class="tab-badge" :class="{ 'is-warn': group.key === 'network' }">
+            {{ tabAlert(group.key) }}
+          </span>
+        </button>
     </div>
 
     <div v-if="!settingsLoaded" class="skeleton-list" aria-label="Загрузка настроек">
@@ -722,71 +867,107 @@ onBeforeUnmount(() => {
     <template v-else>
       <div v-show="activeCategory === 'system'" class="settings-category">
         <section id="sec-updates" class="panel" :class="{ 'is-target': targetSectionId === 'sec-updates' }">
-          <div class="panel-h"><h2>Обновления</h2></div>
-          <p class="panel-d">Выберите, какие части обновить. Конфигурация включает Lua, стратегии, списки и blob-файлы.</p>
-          <p class="panel-d" role="status">
-            <template v-if="updateCheckState === 'checking'">Проверяем обновления...</template>
-            <template v-else-if="updateCheckState === 'error'">Проверка не удалась: {{ updateCheckError }}</template>
-            <template v-else-if="updateCheckState === 'success'">
-              {{ updateCheckResult?.update_available ? 'Есть обновление' : 'Новых выпусков не найдено' }}
-              <template v-if="updateCheckResult?.release"> · {{ updateCheckResult.release }}</template>
-            </template>
-            <template v-else>Версия ещё не проверена</template>
-          </p>
-          <div class="updates-bar">
-            <label class="field">
-              <span>Режим</span>
-              <select v-model="updateMode" :disabled="busyActive">
-                <option value="app">Только Zator</option>
-                <option value="config">Только конфиги и стратегии</option>
-                <option value="full">Всё</option>
-              </select>
-            </label>
+          <div class="panel-h">
+            <h2>Обновления</h2>
+            <span class="chip" :class="updateStatusMeta.chipClass">{{ updateStatusMeta.label }}</span>
+          </div>
+          <p class="panel-d">Выберите область обновления. Конфигурация включает Lua, стратегии, списки и blob-файлы.</p>
+          <div class="meta-bar" role="status">
+            <div class="meta-bar-items">
+              <span class="meta-bar-title">Статус</span>
+              <span v-if="updateCheckState === 'checking'">Проверяем обновления...</span>
+              <span v-else-if="updateCheckState === 'error'">Проверка не удалась: {{ updateCheckError }}</span>
+              <span v-else-if="updateCheckState === 'success'">
+                {{ updateCheckResult?.update_available ? 'Доступно обновление' : 'Установлена актуальная версия' }}
+                <template v-if="updateCheckResult?.release"> · <code>{{ updateCheckResult.release }}</code></template>
+              </span>
+              <span v-else>Версия ещё не проверена</span>
+            </div>
             <button
               type="button"
+              class="ghost btn-compact"
               :disabled="busyActive || updateCheckState === 'checking'"
               :class="{ 'is-busy': updateCheckState === 'checking' }"
               @click="refreshUpdateCheck"
             >
-              Проверить
+              <Icon name="refresh" class="icon-sm" />
+              <span>Проверить</span>
             </button>
-            <button type="button" class="primary" :disabled="busyActive" @click="applyUpdate(updateMode)">Обновить</button>
+          </div>
+          <div class="control-row">
+            <div class="seg-group" role="group" aria-label="Режим обновления">
+              <button type="button" :disabled="busyActive" :class="{ active: updateMode === 'app' }" @click="updateMode = 'app'">
+                Только Zator
+              </button>
+              <button type="button" :disabled="busyActive" :class="{ active: updateMode === 'config' }" @click="updateMode = 'config'">
+                Конфиги и стратегии
+              </button>
+              <button type="button" :disabled="busyActive" :class="{ active: updateMode === 'full' }" @click="updateMode = 'full'">
+                Всё
+              </button>
+            </div>
+            <button
+              type="button"
+              :class="{ primary: !!updateCheckResult?.update_available }"
+              :disabled="busyActive"
+              @click="applyUpdate(updateMode)"
+            >
+              Обновить
+            </button>
           </div>
         </section>
 
         <section id="sec-provider" class="panel" :class="{ 'is-target': targetSectionId === 'sec-provider' }">
-          <div class="panel-h"><h2>Провайдер</h2></div>
-          <p class="panel-d">Нужен для рекомендаций стратегий. Можно задать вручную или определить автоматически.</p>
-          <div class="grid-2">
-            <label class="field"><span>Имя</span><input v-model="providerName" :disabled="busyActive"></label>
-            <label class="field"><span>Город</span><input v-model="providerCity" :disabled="busyActive"></label>
+          <div class="panel-h">
+            <h2>Провайдер</h2>
+            <div class="actions">
+              <span class="chip" :class="providerKnown ? 'on' : 'is-warn'">
+                {{ providerKnown ? provider?.provider : 'не определён' }}
+              </span>
+              <button
+                type="button"
+                class="ghost btn-compact"
+                :disabled="busyActive"
+                :class="{ 'is-busy': busyButton === 'provider-redetect' }"
+                @click="redetectProvider"
+              >
+                <Icon name="refresh" class="icon-sm" />
+                <span>Определить</span>
+              </button>
+            </div>
+          </div>
+          <p class="panel-d">Используется для подбора и рекомендаций стратегий под вашего оператора.</p>
+          <div class="grid-2-start">
+            <label class="field"><span>Имя провайдера</span><input v-model="providerName" placeholder="Например Rostelecom" :disabled="busyActive"></label>
+            <label class="field"><span>Город</span><input v-model="providerCity" placeholder="Необязательно" :disabled="busyActive"></label>
           </div>
           <div class="actions section-actions">
-            <button type="button" class="primary" :disabled="busyActive || !providerName.trim()" @click="saveProvider">Сохранить</button>
             <button
               type="button"
-              :disabled="busyActive"
-              :class="{ 'is-busy': busyButton === 'provider-redetect' }"
-              @click="redetectProvider"
+              :class="{ primary: providerDirty }"
+              :disabled="busyActive || !providerName.trim() || !providerDirty"
+              @click="saveProvider"
             >
-              Определить заново
+              Сохранить
             </button>
+            <span v-if="providerDirty" class="dirty-hint">Есть несохранённые изменения</span>
           </div>
 
           <hr class="panel-divider">
 
           <div class="subsection">
-            <h3>Рекомендации стратегий</h3>
-            <p class="panel-d">В запросе передаётся название провайдера; сервер также видит IP роутера. Подсказки основаны на статистике успешных проверок и кешируются на сутки.</p>
-            <div>
+            <div class="rec-head">
+              <h3>Рекомендации стратегий</h3>
               <button
                 type="button"
+                class="ghost btn-compact"
                 :disabled="!providerKnown || !providerDraftSaved || recommendationsBusy || busyActive"
                 @click="loadRecommendations"
               >
                 {{ recommendationsBusy ? 'Загрузка...' : 'Загрузить рекомендации' }}
               </button>
             </div>
+            <p class="panel-d">В запросе передаётся название провайдера; сервер также видит IP роутера. Статистика успешных проверок кешируется на сутки.</p>
             <p v-if="!providerKnown" class="panel-d sub-note">Сначала определите или сохраните провайдера.</p>
             <p v-else-if="!providerDraftSaved" class="panel-d sub-note">Сначала сохраните изменённое название провайдера.</p>
             <template v-if="recommendations">
@@ -818,7 +999,12 @@ onBeforeUnmount(() => {
         <section id="sec-metrics" class="panel" :class="{ 'is-target': targetSectionId === 'sec-metrics' }">
           <div class="panel-h">
             <h2>Мониторинг (локальный)</h2>
-            <span class="chip" :class="effectiveMetricsMode === 'off' ? '' : 'on'">{{ metricsEffectiveLabel }}</span>
+            <div class="actions">
+              <span class="chip" :class="metricsSettings?.lua_ready ? 'is-ok' : 'is-warn'">
+                Lua metrics-tap: {{ metricsSettings?.lua_ready ? 'загружен' : 'требуется рестарт' }}
+              </span>
+              <span class="chip" :class="effectiveMetricsMode === 'off' ? '' : 'on'">{{ metricsEffectiveLabel }}</span>
+            </div>
           </div>
           <p class="panel-d">
             Сбор нагрузки CPU/RAM, трафика интерфейсов, NFQUEUE и (в режиме «Полный») ленты доменов Lua в ОЗУ (/tmp) на время активной вкладки WebUI.
@@ -859,23 +1045,33 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <div class="grid-2 section-actions">
-            <label class="field">
+          <div class="grid-2-start section-actions">
+            <div class="field">
               <span>Интервал обновления</span>
-              <select
-                :value="metricsSelectedInterval"
-                :disabled="busyActive || metricsSaving"
-                @change="updateMetrics({ interval_sec: Number(($event.target as HTMLSelectElement).value) })"
-              >
-                <option :value="0">Авто ({{ metricsSettings?.default_interval_sec ?? 2 }} с)</option>
-                <option :value="1">1 сек</option>
-                <option :value="2">2 сек</option>
-                <option :value="5">5 сек</option>
-                <option :value="10">10 сек</option>
-              </select>
-            </label>
+              <div class="seg-group seg-sm" role="group" aria-label="Интервал обновления метрик">
+                <button
+                  v-for="opt in [
+                    { v: 0, label: `Авто (${metricsSettings?.default_interval_sec ?? 2}с)` },
+                    { v: 1, label: '1с' },
+                    { v: 2, label: '2с' },
+                    { v: 5, label: '5с' },
+                    { v: 10, label: '10с' },
+                  ]"
+                  :key="opt.v"
+                  type="button"
+                  :disabled="busyActive || metricsSaving"
+                  :class="{ active: metricsSelectedInterval === opt.v }"
+                  @click="updateMetrics({ interval_sec: opt.v })"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
             <label class="toggle-row">
-              <span>Фоновая история графиков в ОЗУ</span>
+              <div class="toggle-copy">
+                <span>Фоновая история графиков в ОЗУ</span>
+                <small class="toggle-desc">Кольцевой буфер 60 точек в памяти процесса zator</small>
+              </div>
               <input
                 type="checkbox"
                 :checked="!!metricsSettings?.bg_history"
@@ -884,30 +1080,30 @@ onBeforeUnmount(() => {
               >
             </label>
           </div>
-          <p class="panel-d sub-note">
-            Кольцевой буфер 60 точек в памяти процесса zator. По умолчанию выключено; при открытой вкладке графики собираются автоматически.
-          </p>
 
-          <div class="error-meta section-actions">
-            <span class="chip" :class="metricsSettings?.lua_ready ? 'is-ok' : 'is-warn'">
-              Lua metrics-tap: {{ metricsSettings?.lua_ready ? 'загружен' : 'требуется рестарт zapret2' }}
-            </span>
-          </div>
-
-          <div v-if="!authRequired && effectiveMetricsMode === 'full'" class="notice-banner is-warn">
+          <div v-if="!authRequired && effectiveMetricsMode === 'full'" class="notice-banner is-warn section-actions">
             <div>
               <strong>Внимание к приватности</strong>
-              <p>Авторизация WebUI отключена — список последних доменов в режиме «Полный» доступен любому пользователю в локальной сети.</p>
+              <p>Авторизация WebUI отключена: список последних доменов в режиме «Полный» доступен любому пользователю в локальной сети.</p>
             </div>
           </div>
         </section>
 
         <section id="sec-telemetry" class="panel" :class="{ 'is-target': targetSectionId === 'sec-telemetry' }">
-          <div class="panel-h"><h2>Анонимная статистика</h2></div>
-          <p class="panel-d">При согласии отправляются псевдоним установки, провайдер, номера стратегий, выбранные TLS blob и режим fake, тип устройства и наличие WebUI. Домены и содержимое трафика не отправляются.</p>
-          <p class="panel-d">Отправка выключена, пока вы явно не дадите согласие.</p>
+          <div class="panel-h">
+            <h2>Анонимная статистика</h2>
+            <span class="chip" :class="{ on: !!telemetrySettings?.enabled }">
+              {{ telemetrySettings?.enabled ? 'вкл' : 'выкл' }}
+            </span>
+          </div>
+          <p class="panel-d">
+            При явном согласии отправляются псевдоним установки, провайдер, номера стратегий, выбранные TLS blob, режим fake и тип устройства. Домены и содержимое трафика не передаются.
+          </p>
           <label class="toggle-row">
-            <span>Разрешить отправку статистики</span>
+            <div class="toggle-copy">
+              <span>Разрешить отправку статистики</span>
+              <small class="toggle-desc">По умолчанию отключено до явного включения</small>
+            </div>
             <input
               type="checkbox"
               :checked="!!telemetrySettings?.enabled"
@@ -921,7 +1117,10 @@ onBeforeUnmount(() => {
         </section>
 
         <section id="sec-backups" class="panel" :class="{ 'is-target': targetSectionId === 'sec-backups' }">
-          <div class="panel-h"><h2>Бэкапы</h2></div>
+          <div class="panel-h">
+            <h2>Бэкапы</h2>
+            <span v-if="(backups?.items || []).length" class="chip">архивов: {{ backups?.items?.length }}</span>
+          </div>
           <p class="panel-d">Снимок конфига и локов. Можно скачать или восстановить из файла.</p>
           <div class="actions">
             <button
@@ -952,7 +1151,7 @@ onBeforeUnmount(() => {
             <div v-for="b in (backups?.items || [])" :key="b.name" class="list-row compact-item">
               <div class="item-meta">
                 <code>{{ b.name }}</code>
-                <small>{{ b.date }} · {{ b.size ?? 0 }}</small>
+                <small>{{ b.date }} · {{ formatBytes(b.size) }}</small>
               </div>
               <div class="actions">
                 <button
@@ -993,11 +1192,17 @@ onBeforeUnmount(() => {
 
       <div v-show="activeCategory === 'bypass'" class="settings-category">
         <section id="sec-modes" class="panel" :class="{ 'is-target': targetSectionId === 'sec-modes' }">
-          <div class="panel-h"><h2>Режимы обхода</h2></div>
-          <p class="panel-d">Авторотация, hostlist, fallback, DNS, UDP games, RST и reasm.</p>
-          <div class="grid-2">
+          <div class="panel-h">
+            <h2>Режимы обхода</h2>
+            <span class="chip" :class="{ on: activeModesCount > 0 }">активно: {{ activeModesCount }} / {{ modes.length }}</span>
+          </div>
+          <p class="panel-d">Переключатели ключевых модулей DPI-обхода. Изменение применяется сразу с перезапуском zapret2.</p>
+          <div class="grid-2-start">
             <label v-for="m in modes" :key="m.key" class="toggle-row">
-              <span>{{ m.title }}</span>
+              <div class="toggle-copy">
+                <span>{{ m.title }}</span>
+                <small class="toggle-desc">{{ m.desc }}</small>
+              </div>
               <input
                 type="checkbox"
                 :checked="!!modeOn(m)"
@@ -1006,9 +1211,13 @@ onBeforeUnmount(() => {
               >
             </label>
           </div>
-          <p v-if="udpGamesSettings?.ports" class="panel-d sub-note">
-            UDP Games порты: <code>{{ udpGamesSettings.ports }}</code> · стратегия профиля 7 во вкладке «Стратегии».
-          </p>
+          <div v-if="udpGamesSettings?.ports" class="meta-bar sub-note">
+            <div class="meta-bar-items">
+              <span class="meta-bar-title">UDP Games</span>
+              <span class="meta-kv">Порты <code>{{ udpGamesSettings.ports }}</code></span>
+              <span class="meta-src">стратегия профиля 7 во вкладке «Стратегии»</span>
+            </div>
+          </div>
         </section>
 
         <section id="sec-tls" class="panel" :class="{ 'is-target': targetSectionId === 'sec-tls' }">
@@ -1016,12 +1225,13 @@ onBeforeUnmount(() => {
             <h2>TLS / QUIC блобы и SNI</h2>
             <span class="chip">{{ tlsBlobSettings?.current_mode || '-' }}</span>
           </div>
-          <p class="panel-d">
-            Глобальный TLS blob: <code>{{ tlsBlobSettings?.current_blob || tlsBlobSettings?.current_mode || '-' }}</code>.
-            Управление глобальным и профильными блобами (включая QUIC/5), режимами фейков, SNI-пулом и загрузкой бинарных файлов вынесено в отдельный раздел.
-          </p>
-          <div class="actions">
-            <router-link class="btn-link" to="/blobs-sni">
+          <p class="panel-d">Управление глобальным и профильными блобами (включая QUIC/5), режимами фейков и SNI-пулом.</p>
+          <div class="meta-bar">
+            <div class="meta-bar-items">
+              <span class="meta-bar-title">Глобальный TLS blob</span>
+              <code>{{ tlsBlobSettings?.current_blob || tlsBlobSettings?.current_mode || '-' }}</code>
+            </div>
+            <router-link class="btn-link btn-compact" to="/blobs-sni">
               <span>Открыть «Блобы и SNI»</span>
               <Icon name="arrow-right" class="icon-sm" />
             </router-link>
@@ -1033,26 +1243,37 @@ onBeforeUnmount(() => {
             <h2>WireGuard fakes</h2>
             <span class="chip" :class="{ on: wgOn }">{{ wgOn ? 'вкл' : 'выкл' }}</span>
           </div>
-          <div class="grid-2">
-            <label class="toggle-row">
-              <span>Включить WG-стратегию</span>
+          <p class="panel-d">Подстановка fake-пакетов для UDP-сессий WireGuard.</p>
+          <div class="grid-2-start">
+            <label class="toggle-row field-full">
+              <div class="toggle-copy">
+                <span>Включить WG-стратегию</span>
+                <small class="toggle-desc">Отправка серий поддельных пакетов перед рукопожатием WireGuard</small>
+              </div>
               <input v-model="wgOn" type="checkbox" :disabled="busyActive">
             </label>
             <label class="field">
-              <span>Repeats</span>
-              <input v-model.number="wgRepeats" type="number" min="2" max="99" :disabled="busyActive">
-            </label>
-            <label class="field field-full">
               <span>Blob</span>
-              <select v-model="wgBlob" :disabled="busyActive">
+              <select v-model="wgBlob" class="mono" :disabled="busyActive">
                 <option v-for="b in (wgBlobSettings?.available_blobs || [])" :key="b" :value="b">{{ b }}</option>
               </select>
             </label>
+            <label class="field">
+              <span>Repeats</span>
+              <input v-model.number="wgRepeats" class="mono" type="number" min="2" max="99" :disabled="busyActive">
+              <small class="field-hint">Диапазон 2-99</small>
+            </label>
           </div>
           <div class="actions section-actions">
-            <button type="button" class="primary" :disabled="busyActive" :class="{ 'is-busy': busyButton === 'wg' }" @click="saveWg(true)">
+            <button
+              type="button"
+              :class="{ primary: wgDirty, 'is-busy': busyButton === 'wg' }"
+              :disabled="busyActive || !wgDirty"
+              @click="saveWg(true)"
+            >
               Сохранить WG
             </button>
+            <span v-if="wgDirty" class="dirty-hint">Есть несохранённые изменения</span>
           </div>
         </section>
 
@@ -1063,38 +1284,56 @@ onBeforeUnmount(() => {
           </div>
           <p v-if="!wssizeRampSettings" class="panel-d">Настройка недоступна в этой сборке или ещё не загружена.</p>
           <template v-else>
-            <p class="panel-d">
-              Googlevideo IP: <strong class="mono">{{ wssizeRampSettings.googlevideo_ips }}</strong>
-              <template v-if="(wssizeRampSettings.googlevideo_local_ips ?? 0) > 0"> · локально: {{ wssizeRampSettings.googlevideo_local_ips }}</template>
-              <template v-if="(wssizeRampSettings.googlevideo_hosts ?? 0) > 0"> · SNI-хостов: {{ wssizeRampSettings.googlevideo_hosts }}</template>
-              · DNS-сбор: {{ wssizeRampSettings.googlevideo_local_collection }}
-              <template v-if="wssizeRampSettings.googlevideo_generated"> · от {{ wssizeRampSettings.googlevideo_generated.slice(0, 16).replace('T', ' ') }} UTC</template>
-            </p>
-            <div class="grid-2">
-              <label class="toggle-row field-full">
-                <span>Включить wssize_ramp</span>
-                <input v-model="wssizeOn" type="checkbox" :disabled="busyActive">
-              </label>
-              <label class="field">
-                <span>Режим</span>
-                <select v-model="wssizeMode" :disabled="busyActive">
-                  <option value="full">full</option>
-                  <option value="lite">lite</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Scale (0-14)</span>
-                <input v-model.number="wssizeScale" type="number" min="0" max="14" :disabled="busyActive">
-              </label>
-            </div>
-            <div class="actions section-actions">
-              <button type="button" class="primary" :disabled="busyActive" :class="{ 'is-busy': busyButton === 'wssize' }" @click="saveWssize">
-                Сохранить
-              </button>
-              <button type="button" class="ghost" :disabled="busyActive" :class="{ 'is-busy': busyButton === 'wssize-refresh' }" @click="refreshWssizeIps">
+            <div class="meta-bar">
+              <div class="meta-bar-items">
+                <span class="meta-bar-title">Googlevideo</span>
+                <span class="meta-kv">IP <code>{{ wssizeRampSettings.googlevideo_ips }}</code></span>
+                <span v-if="(wssizeRampSettings.googlevideo_local_ips ?? 0) > 0" class="meta-kv">локально <code>{{ wssizeRampSettings.googlevideo_local_ips }}</code></span>
+                <span v-if="(wssizeRampSettings.googlevideo_hosts ?? 0) > 0" class="meta-kv">SNI <code>{{ wssizeRampSettings.googlevideo_hosts }}</code></span>
+                <span class="meta-kv">DNS <code>{{ wssizeRampSettings.googlevideo_local_collection }}</code></span>
+                <span v-if="wssizeRampSettings.googlevideo_generated" class="meta-src">{{ wssizeRampSettings.googlevideo_generated.slice(0, 16).replace('T', ' ') }} UTC</span>
+              </div>
+              <button
+                type="button"
+                class="ghost btn-compact"
+                :disabled="busyActive"
+                :class="{ 'is-busy': busyButton === 'wssize-refresh' }"
+                @click="refreshWssizeIps"
+              >
                 <Icon name="refresh" class="icon-sm" />
                 <span>Обновить IP</span>
               </button>
+            </div>
+            <div class="grid-2-start">
+              <label class="toggle-row field-full">
+                <div class="toggle-copy">
+                  <span>Включить wssize_ramp</span>
+                  <small class="toggle-desc">Адаптивное сужение TCP window для видеопотоков Googlevideo</small>
+                </div>
+                <input v-model="wssizeOn" type="checkbox" :disabled="busyActive">
+              </label>
+              <div class="field">
+                <span>Режим</span>
+                <div class="seg-group" role="group" aria-label="Режим wssize_ramp">
+                  <button type="button" :disabled="busyActive" :class="{ active: wssizeMode === 'full' }" @click="wssizeMode = 'full'">full</button>
+                  <button type="button" :disabled="busyActive" :class="{ active: wssizeMode === 'lite' }" @click="wssizeMode = 'lite'">lite</button>
+                </div>
+              </div>
+              <label class="field">
+                <span>Scale (0-14)</span>
+                <input v-model.number="wssizeScale" class="mono" type="number" min="0" max="14" :disabled="busyActive">
+              </label>
+            </div>
+            <div class="actions section-actions">
+              <button
+                type="button"
+                :class="{ primary: wssizeDirty, 'is-busy': busyButton === 'wssize' }"
+                :disabled="busyActive || !wssizeDirty"
+                @click="saveWssize"
+              >
+                Сохранить
+              </button>
+              <span v-if="wssizeDirty" class="dirty-hint">Есть несохранённые изменения</span>
             </div>
           </template>
         </section>
@@ -1103,33 +1342,33 @@ onBeforeUnmount(() => {
       <div v-show="activeCategory === 'network'" class="settings-category">
         <section id="sec-firewall" class="panel" :class="{ 'is-target': targetSectionId === 'sec-firewall' }">
           <div class="panel-h"><h2>Firewall / Offload</h2></div>
-          <p class="panel-d">Тип межсетевого экрана и flow offload.</p>
-          <div class="grid-2">
-            <div class="fw-pair">
-              <label class="field">
-                <span>FWTYPE</span>
-                <select v-model="fw" :disabled="busyActive">
-                  <option value="iptables">iptables</option>
-                  <option value="nftables">nftables</option>
-                </select>
-              </label>
-              <button type="button" :class="{ primary: fwDirty }" :disabled="busyActive" @click="saveSelect('fwtype', fw, 'FWTYPE')">
-                Сохранить FW
-              </button>
+          <p class="panel-d">Тип межсетевого экрана и аппаратное/программное ускорение маршрутизации.</p>
+          <div class="grid-2-start">
+            <div class="field">
+              <span>FWTYPE</span>
+              <div class="control-row">
+                <div class="seg-group" role="group" aria-label="Тип firewall">
+                  <button v-for="t in ['iptables', 'nftables']" :key="t" type="button" :disabled="busyActive" :class="{ active: fw === t }" @click="fw = t">
+                    {{ t }}
+                  </button>
+                </div>
+                <button type="button" :class="{ primary: fwDirty }" :disabled="busyActive || !fwDirty" @click="saveSelect('fwtype', fw, 'FWTYPE')">
+                  Сохранить FW
+                </button>
+              </div>
             </div>
-            <div class="fw-pair">
-              <label class="field">
-                <span>FLOWOFFLOAD</span>
-                <select v-model="offload" :disabled="busyActive">
-                  <option value="donttouch">donttouch</option>
-                  <option value="none">none</option>
-                  <option value="software">software</option>
-                  <option value="hardware">hardware</option>
-                </select>
-              </label>
-              <button type="button" :class="{ primary: offloadDirty }" :disabled="busyActive" @click="saveSelect('flowoffload', offload, 'Offload')">
-                Сохранить Offload
-              </button>
+            <div class="field">
+              <span>FLOWOFFLOAD</span>
+              <div class="control-row">
+                <div class="seg-group" role="group" aria-label="Режим flow offload">
+                  <button v-for="o in ['donttouch', 'none', 'software', 'hardware']" :key="o" type="button" :disabled="busyActive" :class="{ active: offload === o }" @click="offload = o">
+                    {{ o }}
+                  </button>
+                </div>
+                <button type="button" :class="{ primary: offloadDirty }" :disabled="busyActive || !offloadDirty" @click="saveSelect('flowoffload', offload, 'Offload')">
+                  Сохранить Offload
+                </button>
+              </div>
             </div>
           </div>
         </section>
@@ -1138,56 +1377,139 @@ onBeforeUnmount(() => {
           <div class="panel-h">
             <h2>Интерфейсы WAN / LAN</h2>
             <span v-if="ifacesSettings?.needs_autodetect" class="chip is-warn">нужно задать</span>
+            <span v-else-if="wanTokens.length >= 2" class="chip is-info">multi-WAN: {{ wanTokens.length }}</span>
           </div>
           <p class="panel-d">
-            На Keenetic/Entware без <code>IFACE_WAN</code> / <code>IFACE_LAN</code> правила NFQUEUE не цепляют трафик.
-            WAN: uplink (default route), LAN: локальный bridge (обычно <code>br0</code>).
+            Задают внешние и локальный интерфейсы для правил NFQUEUE. Для multi-WAN перечислите uplink-интерфейсы через пробел.
           </p>
-          <p v-if="ifacesSettings?.suggested" class="panel-d">
-            Автоопределение:
-            WAN=<code>{{ ifacesSettings.suggested.wan || '-' }}</code>,
-            LAN=<code>{{ ifacesSettings.suggested.lan || '-' }}</code>
-            <template v-if="ifacesSettings.suggested.source"> · {{ ifacesSettings.suggested.source }}</template>
-          </p>
-          <div class="grid-2">
-            <label class="field">
-              <span>IFACE_WAN (внешний)</span>
-              <select v-model="ifaceWan" :disabled="busyActive">
-                <option v-for="n in ifaceOptions" :key="'w-' + n" :value="n">{{ n }}</option>
-              </select>
-            </label>
+          <div v-if="ifacesSettings?.suggested" class="meta-bar">
+            <div class="meta-bar-items">
+              <span class="meta-bar-title">Автоопределение</span>
+              <span class="meta-kv">WAN <code>{{ ifacesSettings.suggested.wan || 'не найден' }}</code></span>
+              <span v-if="ifacesSettings.suggested.wan6" class="meta-kv">WAN6 <code>{{ ifacesSettings.suggested.wan6 }}</code></span>
+              <span class="meta-kv">LAN <code>{{ ifacesSettings.suggested.lan || 'не найден' }}</code></span>
+              <span v-if="ifacesSettings.suggested.source" class="meta-src">{{ ifacesSettings.suggested.source }}</span>
+            </div>
+            <button
+              type="button"
+              class="ghost btn-compact"
+              :disabled="busyActive"
+              :class="{ 'is-busy': busyButton === 'ifaces-auto' }"
+              @click="redetectIfaces"
+            >
+              <Icon name="refresh" class="icon-sm" />
+              <span>Определить заново</span>
+            </button>
+          </div>
+          <div class="ifaces-grid">
+            <div class="field">
+              <span>IFACE_WAN (внешние IPv4)</span>
+              <input v-model="ifaceWan" type="text" class="mono" placeholder="ppp0 eth3" :disabled="busyActive" />
+              <div v-if="wanChipOptions.length" class="wan-chips">
+                <button
+                  v-for="item in wanChipOptions"
+                  :key="'wc-' + item.name"
+                  type="button"
+                  class="chip chip-toggle"
+                  :class="{ on: wanTokens.includes(item.name) }"
+                  :aria-pressed="wanTokens.includes(item.name)"
+                  :title="item.up === false ? item.name + ' (down)' : item.name"
+                  :disabled="busyActive"
+                  @click="toggleWanToken(item.name)"
+                >
+                  <Icon v-if="wanTokens.includes(item.name)" name="check" class="chip-icon" />
+                  <span>{{ item.name }}</span>
+                </button>
+              </div>
+            </div>
             <label class="field">
               <span>IFACE_LAN (локальный)</span>
-              <select v-model="ifaceLan" :disabled="busyActive">
-                <option v-for="n in ifaceOptions" :key="'l-' + n" :value="n">{{ n }}</option>
+              <select v-model="ifaceLan" class="mono" :disabled="busyActive">
+                <option v-for="n in lanSelectOptions" :key="'l-' + n" :value="n">{{ n }}</option>
               </select>
+              <small class="field-hint">Обычно br0 или локальный bridge</small>
+            </label>
+            <label class="field">
+              <span class="field-label-row">
+                <span>IFACE_WAN6 (IPv6)</span>
+                <button v-if="ifaceWan6.trim()" type="button" class="inline-clear" :disabled="busyActive" @click="clearWan6">
+                  Очистить
+                </button>
+              </span>
+              <input v-model="ifaceWan6" type="text" class="mono" placeholder="По умолчанию: IFACE_WAN" :disabled="busyActive" />
+              <small class="field-hint">Оставьте пустым для наследования IFACE_WAN</small>
             </label>
           </div>
           <div class="actions section-actions">
-            <button type="button" class="primary" :disabled="busyActive" :class="{ 'is-busy': busyButton === 'ifaces' }" @click="saveIfaces">
-              Сохранить
+            <button
+              type="button"
+              :class="{ primary: ifacesDirty || ifacesSettings?.needs_autodetect, 'is-busy': busyButton === 'ifaces' }"
+              :disabled="busyActive"
+              @click="saveIfaces"
+            >
+              Сохранить интерфейсы
             </button>
-            <button type="button" :disabled="busyActive" :class="{ 'is-busy': busyButton === 'ifaces-auto' }" @click="redetectIfaces">
-              Определить заново
-            </button>
+            <span v-if="ifacesDirty" class="dirty-hint">Есть несохранённые изменения</span>
+          </div>
+
+          <hr v-if="ifacesSettings?.bindfix" class="panel-divider">
+
+          <div v-if="ifacesSettings?.bindfix" class="bindfix-block" :class="{ 'is-muted': ifacesSettings.keenetic === false }">
+            <div class="rec-head">
+              <div class="bindfix-title">
+                <strong>Keenetic PBR bind-fix</strong>
+                <span class="mono bindfix-flags">--bind-fix4 / --bind-fix6</span>
+                <span v-if="ifacesSettings.keenetic === false" class="bindfix-platform-note">только Keenetic / Netcraze</span>
+              </div>
+              <span class="chip" :class="ifacesSettings.bindfix.effective ? 'is-ok' : ''">
+                {{ ifacesSettings.bindfix.effective ? 'активен' : 'выключен' }}
+              </span>
+            </div>
+            <p class="panel-d">
+              Предотвращает перенос сокетов между каналами на Keenetic с multi-WAN и политиками доступа.
+              <template v-if="ifacesSettings.bindfix.reason"> Причина: {{ ifacesSettings.bindfix.reason }}.</template>
+            </p>
+            <div class="bindfix-controls">
+              <div class="seg-group" role="group" aria-label="Режим Z2R_KEENETIC_BINDFIX">
+                <button type="button" :disabled="busyActive" :class="{ active: bindfixMode === 'auto' }" @click="bindfixMode = 'auto'">Авто</button>
+                <button type="button" :disabled="busyActive" :class="{ active: bindfixMode === '1' }" @click="bindfixMode = '1'">Всегда вкл</button>
+                <button type="button" :disabled="busyActive" :class="{ active: bindfixMode === '0' }" @click="bindfixMode = '0'">Выкл</button>
+              </div>
+              <button
+                type="button"
+                :class="{ primary: bindfixDirty, 'is-busy': busyButton === 'ifaces-bindfix' }"
+                :disabled="busyActive || !bindfixDirty"
+                @click="saveBindfix"
+              >
+                Применить
+              </button>
+            </div>
           </div>
         </section>
 
         <section id="sec-ports" class="panel" :class="{ 'is-target': targetSectionId === 'sec-ports' }">
-          <div class="panel-h"><h2>Порты NFQWS2</h2></div>
-          <p class="panel-d">Дополнительные порты, которые обрабатывает nfqws2.</p>
+          <div class="panel-h">
+            <h2>Порты NFQWS2</h2>
+            <span v-if="portList.length" class="chip">добавлено: {{ portList.length }}</span>
+          </div>
+          <p class="panel-d">Дополнительные порты TCP и UDP, которые перехватывает nfqws2.</p>
           <div class="port-add-form">
-            <select v-model="portProto" :disabled="busyActive" aria-label="Протокол">
-              <option value="tcp">TCP</option>
-              <option value="udp">UDP</option>
-            </select>
-            <input v-model="portValue" :disabled="busyActive" placeholder="443 или 1000-2000" aria-label="Порт или диапазон">
-            <button type="button" class="primary" :disabled="busyActive" @click="addPort">
+            <div class="seg-group" role="group" aria-label="Протокол">
+              <button type="button" :disabled="busyActive" :class="{ active: portProto === 'tcp' }" @click="portProto = 'tcp'">TCP</button>
+              <button type="button" :disabled="busyActive" :class="{ active: portProto === 'udp' }" @click="portProto = 'udp'">UDP</button>
+            </div>
+            <input v-model="portValue" class="mono" :disabled="busyActive" placeholder="443 или 1000-2000" aria-label="Порт или диапазон">
+            <button type="button" class="primary" :disabled="busyActive || !portValue.trim()" @click="addPort">
               <Icon name="plus" class="icon-sm" />
               <span>Добавить</span>
             </button>
           </div>
-          <p v-if="ports?.[portProto]?.full" class="panel-d sub-note">Текущие: <code>{{ ports[portProto]?.full }}</code></p>
+          <div v-if="ports?.[portProto]?.full" class="meta-bar sub-note">
+            <div class="meta-bar-items">
+              <span class="meta-bar-title">Итого {{ portProto.toUpperCase() }}</span>
+              <code>{{ ports[portProto]?.full }}</code>
+            </div>
+          </div>
           <div v-if="portList.length" class="list-stack list-top-gap">
             <div v-for="p in portList" :key="p" class="list-row compact-item">
               <code>{{ p }}</code>
@@ -1211,58 +1533,70 @@ onBeforeUnmount(() => {
             <h2>Client scopes</h2>
             <span class="chip" :class="{ on: scopeForm.enable }">{{ scopeForm.enable ? 'вкл' : 'выкл' }}</span>
           </div>
-          <p class="panel-d">Разные стратегии для разных клиентов по mark. Локи задаются во вкладке «Стратегии».</p>
-          <div class="grid-2">
-            <label class="toggle-row">
-              <span>Включить режим mark</span>
+          <p class="panel-d">Разные стратегии для отдельных устройств по fwmark. Локи задаются во вкладке «Стратегии».</p>
+          <div class="grid-3">
+            <label class="toggle-row field-full">
+              <div class="toggle-copy">
+                <span>Включить режим mark</span>
+                <small class="toggle-desc">Выделяет клиентские scope по битовой маске fwmark</small>
+              </div>
               <input v-model="scopeForm.enable" type="checkbox" :disabled="busyActive">
             </label>
-            <label class="field"><span>mask</span><input v-model="scopeForm.mask" :disabled="busyActive"></label>
-            <label class="field"><span>shift</span><input v-model="scopeForm.shift" type="number" min="0" max="31" :disabled="busyActive"></label>
-            <label class="field"><span>max</span><input v-model="scopeForm.max" type="number" min="1" max="255" :disabled="busyActive"></label>
+            <label class="field"><span>Mask</span><input v-model="scopeForm.mask" class="mono" :disabled="busyActive"></label>
+            <label class="field"><span>Shift</span><input v-model="scopeForm.shift" class="mono" type="number" min="0" max="31" :disabled="busyActive"></label>
+            <label class="field"><span>Max scopes</span><input v-model="scopeForm.max" class="mono" type="number" min="1" max="255" :disabled="busyActive"></label>
           </div>
           <div class="actions section-actions">
-            <button type="button" class="primary" :disabled="busyActive" :class="{ 'is-busy': busyButton === 'scope' }" @click="saveScope">
+            <button
+              type="button"
+              :class="{ primary: scopeDirty, 'is-busy': busyButton === 'scope' }"
+              :disabled="busyActive || !scopeDirty"
+              @click="saveScope"
+            >
               Сохранить scopes
             </button>
+            <span v-if="scopeDirty" class="dirty-hint">Есть несохранённые изменения</span>
           </div>
 
           <hr class="panel-divider">
 
-          <p class="panel-d">IP клиента -> mark scope. Устройства с этим IP будут использовать стратегии выбранного mark.</p>
-          <div class="client-scope-form">
-            <label class="field">
-              <span>IP клиента</span>
-              <input v-model="clientIP" :disabled="busyActive" placeholder="192.168.1.10 или IPv6">
-            </label>
-            <label class="field">
-              <span>Mark ID</span>
-              <input v-model="clientScopeID" :disabled="busyActive" type="number" min="1" :max="scopes.max_scope || 255">
-            </label>
-            <button type="button" class="primary" :disabled="busyActive" @click="addClientScope">
-              <Icon name="plus" class="icon-sm" />
-              <span>Добавить</span>
-            </button>
-          </div>
-          <div v-if="clientMappings.length" class="list-stack list-top-gap">
-            <div v-for="mapping in clientMappings" :key="mapping.ip" class="list-row compact-item">
-              <div class="item-meta">
-                <code>{{ mapping.ip }}</code>
-                <span class="chip">{{ mapping.scope }}</span>
-              </div>
-              <button
-                type="button"
-                class="ghost danger icon-btn"
-                aria-label="Удалить клиента"
-                title="Удалить клиента"
-                :disabled="busyActive"
-                @click="removeClientScope(mapping)"
-              >
-                <Icon name="trash" class="icon-sm" />
+          <div class="subsection">
+            <h3>Привязка клиентов по IP</h3>
+            <p class="panel-d">Устройства с указанным IP будут использовать стратегии выбранного mark.</p>
+            <div class="client-scope-form">
+              <label class="field">
+                <span>IP клиента</span>
+                <input v-model="clientIP" class="mono" :disabled="busyActive" placeholder="192.168.1.10 или IPv6">
+              </label>
+              <label class="field">
+                <span>Mark ID</span>
+                <input v-model="clientScopeID" class="mono" :disabled="busyActive" type="number" min="1" :max="scopes.max_scope || 255">
+              </label>
+              <button type="button" class="primary" :disabled="busyActive || !clientIP.trim()" @click="addClientScope">
+                <Icon name="plus" class="icon-sm" />
+                <span>Добавить</span>
               </button>
             </div>
+            <div v-if="clientMappings.length" class="list-stack list-top-gap">
+              <div v-for="mapping in clientMappings" :key="mapping.ip" class="list-row compact-item">
+                <div class="item-meta">
+                  <code>{{ mapping.ip }}</code>
+                  <span class="chip">{{ mapping.scope }}</span>
+                </div>
+                <button
+                  type="button"
+                  class="ghost danger icon-btn"
+                  aria-label="Удалить клиента"
+                  title="Удалить клиента"
+                  :disabled="busyActive"
+                  @click="removeClientScope(mapping)"
+                >
+                  <Icon name="trash" class="icon-sm" />
+                </button>
+              </div>
+            </div>
+            <p v-else class="panel-d sub-note">IP-маппинги ещё не добавлены.</p>
           </div>
-          <p v-else class="panel-d sub-note">IP-маппинги ещё не добавлены.</p>
         </section>
       </div>
 
@@ -1274,23 +1608,40 @@ onBeforeUnmount(() => {
         <section id="sec-config" class="panel" :class="{ 'is-target': targetSectionId === 'sec-config' }">
           <div class="panel-h">
             <h2>Конфиг zapret2</h2>
-            <button type="button" class="ghost compact-btn" :disabled="busyActive" @click="loadConfig">
-              <Icon name="refresh" class="icon-sm" />
-              <span>Перечитать</span>
-            </button>
+            <div class="actions">
+              <span v-if="configLoaded" class="chip">строк: {{ configLinesCount }}</span>
+              <span v-if="configDirty" class="chip is-warn">изменён</span>
+              <button type="button" class="ghost btn-compact" :disabled="busyActive" @click="loadConfig">
+                <Icon name="refresh" class="icon-sm" />
+                <span>Перечитать</span>
+              </button>
+            </div>
           </div>
-          <p class="panel-d">Сырой файл · <code>{{ configPath || '/opt/zapret2/config' }}</code></p>
+          <div class="meta-bar">
+            <div class="meta-bar-items">
+              <span class="meta-bar-title">Файл</span>
+              <code>{{ configPath || '/opt/zapret2/config' }}</code>
+            </div>
+          </div>
           <textarea v-if="configLoaded" v-model="configText" class="config-editor" :disabled="busyActive" spellcheck="false" />
           <div v-else class="skeleton-row is-tall" aria-label="Загрузка конфига" />
           <div class="actions section-actions">
             <button
               type="button"
-              class="primary"
-              :disabled="busyActive || !configLoaded"
-              :class="{ 'is-busy': busyButton === 'cfg-save' }"
+              :class="{ primary: configDirty, 'is-busy': busyButton === 'cfg-save' }"
+              :disabled="busyActive || !configLoaded || !configDirty"
               @click="saveConfig"
             >
               Сохранить и перезапустить
+            </button>
+            <button
+              v-if="configDirty"
+              type="button"
+              class="ghost"
+              :disabled="busyActive"
+              @click="resetConfigDraft"
+            >
+              Сбросить правки
             </button>
           </div>
         </section>
@@ -1298,7 +1649,7 @@ onBeforeUnmount(() => {
         <section id="sec-errors" class="panel" :class="{ 'is-target': targetSectionId === 'sec-errors' }">
           <div class="panel-h">
             <h2>Ошибки nfqws2</h2>
-            <button type="button" class="ghost compact-btn" :disabled="busyActive" @click="loadErrors">
+            <button type="button" class="ghost btn-compact" :disabled="busyActive" @click="loadErrors">
               <Icon name="refresh" class="icon-sm" />
               <span>Обновить</span>
             </button>
@@ -1306,12 +1657,14 @@ onBeforeUnmount(() => {
           <p class="panel-d">Последние сообщения демона nfqws2.</p>
           <p v-if="!errors.available" class="panel-d">Журнал пуст или не найден.</p>
           <template v-else>
-            <div class="error-meta">
-              <code>{{ errors.path }}</code>
-              <span class="chip">строк: {{ errors.lines }}</span>
-              <span v-if="errors.suppressed_conntrack > 0" class="chip is-warn">
-                скрыто conntrack: {{ errors.suppressed_conntrack }}
-              </span>
+            <div class="meta-bar">
+              <div class="meta-bar-items">
+                <code>{{ errors.path }}</code>
+                <span class="chip">строк: {{ errors.lines }}</span>
+                <span v-if="errors.suppressed_conntrack > 0" class="chip is-warn">
+                  скрыто conntrack: {{ errors.suppressed_conntrack }}
+                </span>
+              </div>
             </div>
             <pre class="error-log">{{ errors.content || '(пусто)' }}</pre>
           </template>
@@ -1333,11 +1686,105 @@ onBeforeUnmount(() => {
 .sub-note { margin: 0.7rem 0 0; }
 .list-top-gap { margin-top: 0.8rem; }
 
-.updates-bar {
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.15rem;
+  height: 1.15rem;
+  padding: 0 0.3rem;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.tab-badge.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.tab-pill.active .tab-badge {
+  background: color-mix(in srgb, var(--accent-ink) 18%, transparent);
+  color: var(--accent-ink);
+}
+
+.meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 0.9rem;
+  padding: 0.58rem 0.8rem;
+  margin-bottom: 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.meta-bar-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.75rem;
+  min-width: 0;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.meta-bar-title {
+  color: var(--ink-2);
+  font-weight: 600;
+}
+
+.meta-kv {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.meta-src {
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  color: var(--muted);
+}
+
+.grid-2-start {
   display: grid;
-  grid-template-columns: minmax(12rem, 1fr) auto auto;
-  gap: 0.5rem;
-  align-items: end;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  align-items: start;
+}
+
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+  align-items: start;
+}
+
+.control-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+}
+
+.toggle-copy {
+  display: grid;
+  gap: 0.14rem;
+  min-width: 0;
+}
+
+.toggle-desc {
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 400;
+  line-height: 1.3;
 }
 
 .subsection {
@@ -1357,17 +1804,10 @@ onBeforeUnmount(() => {
   gap: 0.5rem;
 }
 
-.fw-pair {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 0.5rem;
-  align-items: end;
-}
-
 .port-add-form {
   display: grid;
-  grid-template-columns: 7rem minmax(10rem, 1fr) auto;
-  gap: 0.5rem;
+  grid-template-columns: auto minmax(10rem, 1fr) auto;
+  gap: 0.55rem;
   align-items: center;
 }
 
@@ -1395,17 +1835,145 @@ onBeforeUnmount(() => {
 .item-meta small { color: var(--muted); font-size: 0.78rem; }
 .item-meta code { overflow-wrap: anywhere; }
 
-.error-meta {
+.btn-compact {
+  min-height: 1.85rem;
+  padding: 0.32rem 0.68rem;
+  font-size: 0.8rem;
+}
+
+.ifaces-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.75rem;
+  align-items: start;
+}
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.inline-clear {
+  min-height: auto;
+  padding: 0.05rem 0.28rem;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.74rem;
+  font-weight: 500;
+}
+
+.inline-clear:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+.field-hint {
+  color: var(--muted);
+  font-size: 0.74rem;
+  line-height: 1.3;
+}
+
+.dirty-hint {
+  color: var(--warn);
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
+.wan-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.15rem;
+}
+
+.chip-toggle {
+  min-height: auto;
+  padding: 0.2rem 0.52rem;
+  cursor: pointer;
+}
+
+.chip-toggle:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+  color: var(--ink);
+}
+
+.chip-toggle.on:hover:not(:disabled) {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}
+
+.chip-toggle:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.chip-toggle:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.chip-icon {
+  width: 0.72rem;
+  height: 0.72rem;
+  flex: 0 0 auto;
+}
+
+.bindfix-block {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.bindfix-block.is-muted {
+  opacity: 0.86;
+}
+
+.bindfix-title {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem;
-  margin-bottom: 0.65rem;
+}
+
+.bindfix-flags {
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.bindfix-platform-note {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.bindfix-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem 0.8rem;
+}
+
+@media (max-width: 820px) {
+  .ifaces-grid,
+  .grid-3,
+  .grid-2-start {
+    grid-template-columns: 1fr;
+  }
+  .meta-bar,
+  .control-row,
+  .bindfix-controls {
+    align-items: stretch;
+  }
 }
 
 @media (max-width: 720px) {
-  .updates-bar,
-  .fw-pair,
   .port-add-form,
   .client-scope-form {
     grid-template-columns: 1fr;

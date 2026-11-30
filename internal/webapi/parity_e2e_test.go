@@ -1,15 +1,21 @@
 package webapi
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/AloofLibra/zator/internal/backup"
 	"github.com/AloofLibra/zator/internal/config"
+	"github.com/AloofLibra/zator/internal/metrics"
+	"github.com/AloofLibra/zator/internal/netiface"
 	"github.com/AloofLibra/zator/internal/orchestra"
+	"github.com/AloofLibra/zator/internal/platform"
 	"github.com/AloofLibra/zator/internal/uiembed"
 )
 
@@ -148,5 +154,185 @@ func TestParity160EndToEndWorkflow(t *testing.T) {
 	wantStatus(t, resp, http.StatusOK)
 	if blobsOut["config_dirty"] != false {
 		t.Errorf("expected config_dirty=false after overlays reapply, got %v", blobsOut["config_dirty"])
+	}
+}
+
+func TestParity161MultiWANAndBindfix(t *testing.T) {
+	sysRoot := t.TempDir()
+	for _, n := range []string{"br0", "ppp0", "eth3", "nwg0"} {
+		dir := filepath.Join(sysRoot, "sys", "class", "net", n)
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "operstate"), []byte("up\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "type"), []byte("1\n"), 0o644)
+		if n == "br0" {
+			_ = os.MkdirAll(filepath.Join(dir, "bridge"), 0o755)
+		}
+	}
+
+	det := netiface.Detector{
+		Root: sysRoot,
+		Run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "-4 route show table all"):
+				return []byte("default via 10.0.0.1 dev ppp0\ndefault via 192.168.10.1 dev eth3 table 101\n"), nil
+			case strings.Contains(joined, "-4 route show default"):
+				return []byte("default via 10.0.0.1 dev ppp0\n"), nil
+			case strings.Contains(joined, "-6 route show table all"), strings.Contains(joined, "-6 route show default"):
+				return []byte("default dev ppp0\n"), nil
+			case strings.Contains(joined, "link show"):
+				return []byte("2: ppp0: <POINTOPOINT>\n    link/ppp\n3: eth3: <BROADCAST>\n    link/ether\n4: nwg0: <POINTOPOINT>\n    link/none\n"), nil
+			case strings.Contains(joined, "rule show"):
+				return []byte("0: from all lookup local\n32766: from all fwmark 0x1 lookup 101\n"), nil
+			default:
+				return nil, nil
+			}
+		},
+	}
+
+	e := newEnv(t, envOpts{})
+	e.app.Platform = platform.Platform{
+		Kind:       platform.KindEntware,
+		InitSystem: platform.InitEntware,
+		Hardware:   platform.HardwareKeenetic,
+	}
+	e.app.IfaceDetector = &det
+
+	defCfg, err := uiembed.ConfigDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.app.Paths.ZapretConfig, defCfg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ApplyZapretRuntime синхронизирует Entware/zapret init + автоопределяет multi-WAN и IFACE_WAN6.
+	if _, err := e.app.ApplyZapretRuntime(); err != nil {
+		t.Fatalf("ApplyZapretRuntime: %v", err)
+	}
+	initBytes, err := os.ReadFile(filepath.Join(e.app.Paths.ZapretRoot, "init.d", "sysv", "zapret2"))
+	if err != nil || !strings.Contains(string(initBytes), "z2r_bindfix_wanted") {
+		t.Fatalf("expected synced Keenetic init override, err=%v", err)
+	}
+	cfgAfterRuntime, err := config.Load(e.app.Paths.ZapretConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lan, _ := cfgAfterRuntime.GetIface(config.IfaceLAN); lan != "br0" {
+		t.Fatalf("runtime IFACE_LAN = %q, want br0", lan)
+	}
+	if wan, _ := cfgAfterRuntime.GetIface(config.IfaceWAN); wan != "ppp0 eth3" {
+		t.Fatalf("runtime IFACE_WAN = %q, want %q", wan, "ppp0 eth3")
+	}
+	if wan6, _ := cfgAfterRuntime.GetIface(config.IfaceWAN6); wan6 != "ppp0" {
+		t.Fatalf("runtime IFACE_WAN6 = %q, want ppp0", wan6)
+	}
+
+	// 2. WebAPI: ручной multi-WAN -> очистка WAN6 -> redetect (merge без сужения ручного nwg0) -> bindfix.
+	resp, out := e.post("/cgi-bin/settings.cgi", "setting", "ifaces", "action", "set", "lan", "br0", "wan", "nwg0 ppp0", "wan6", "ppp0", "restart", "0")
+	wantOK(t, resp, out)
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "ifaces", "action", "set", "lan", "br0", "wan", "nwg0 ppp0", "wan6_clear", "1", "restart", "0")
+	wantOK(t, resp, out)
+	if out["wan6"] != "" {
+		t.Fatalf("expected cleared wan6, got %v", out["wan6"])
+	}
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "ifaces", "action", "redetect", "restart", "0")
+	wantOK(t, resp, out)
+	if out["wan"] != "nwg0 ppp0 eth3" || out["wan6"] != "ppp0" {
+		t.Fatalf("redetect merge mismatch: %+v", out)
+	}
+
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "keenetic_bindfix", "value", "0", "restart", "0")
+	wantOK(t, resp, out)
+	if out["effective"] != false || out["mode"] != "0" {
+		t.Fatalf("bindfix=0 output: %+v", out)
+	}
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "keenetic_bindfix", "value", "1", "restart", "0")
+	wantOK(t, resp, out)
+	if out["effective"] != true || out["mode"] != "1" {
+		t.Fatalf("bindfix=1 output: %+v", out)
+	}
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "keenetic_bindfix", "value", "auto", "restart", "0")
+	wantOK(t, resp, out)
+	if out["effective"] != true || out["mode"] != "auto" {
+		t.Fatalf("bindfix=auto output: %+v", out)
+	}
+
+	// 3. WebAPI /api/metrics и metrics.Manager корректно отдают multi-WAN список.
+	resp, mOut := e.get("/api/metrics")
+	wantStatus(t, resp, http.StatusOK)
+	netMap, _ := mOut["network"].(map[string]any)
+	wansRaw, _ := netMap["wans"].([]any)
+	if len(wansRaw) != 3 || wansRaw[0] != "nwg0" || wansRaw[1] != "ppp0" || wansRaw[2] != "eth3" {
+		t.Fatalf("/api/metrics network.wans = %#v", netMap)
+	}
+
+	// 4. Smart backup restore сохраняет POLICY_* и Z2R_KEENETIC_BINDFIX поверх config.default,
+	// после чего ApplyZapretRuntime повторно подтягивает multi-WAN без потери настроек.
+	cfgLive, err := config.Load(e.app.Paths.ZapretConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cfgLive.Set("POLICY_NAME", "ZapretPolicy")
+	_ = cfgLive.Set("POLICY_MARK", "0x2")
+	_ = cfgLive.Set("POLICY_EXCLUDE", "1")
+	_ = cfgLive.SetKeeneticBindfix("1")
+	if err := cfgLive.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	bm := backup.New(e.app.Paths)
+	bkInfo, err := bm.Create(backup.CreateOptions{})
+	if err != nil {
+		t.Fatalf("backup create: %v", err)
+	}
+	if err := os.WriteFile(e.app.Paths.ZapretConfig, defCfg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bm.Restore(bkInfo.Name, backup.RestoreOptions{Mode: backup.ModeSmart}); err != nil {
+		t.Fatalf("backup smart restore: %v", err)
+	}
+	restoredCfg, err := config.Load(e.app.Paths.ZapretConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{
+		"POLICY_NAME":          "ZapretPolicy",
+		"POLICY_MARK":          "0x2",
+		"POLICY_EXCLUDE":       "1",
+		"Z2R_KEENETIC_BINDFIX": "1",
+	} {
+		if got, _ := restoredCfg.Get(k); got != want {
+			t.Fatalf("smart restore %s = %q, want %q", k, got, want)
+		}
+	}
+	if _, err := e.app.ApplyZapretRuntime(); err != nil {
+		t.Fatalf("ApplyZapretRuntime after smart restore: %v", err)
+	}
+	afterSmartRuntime, err := config.Load(e.app.Paths.ZapretConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := afterSmartRuntime.GetIface(config.IfaceWAN); got != "ppp0 eth3" {
+		t.Fatalf("runtime after smart restore IFACE_WAN = %q, want %q", got, "ppp0 eth3")
+	}
+	if got, _ := afterSmartRuntime.Get("Z2R_KEENETIC_BINDFIX"); got != "1" {
+		t.Fatalf("runtime after smart restore Z2R_KEENETIC_BINDFIX = %q, want 1", got)
+	}
+
+	mRoot := t.TempDir()
+	now := time.Unix(1700002000, 0)
+	mgr := metrics.NewManager(metrics.Config{
+		Paths:    e.app.Paths,
+		Platform: e.app.Platform,
+		Mode:     metrics.ModeBasic,
+		ProcRoot: filepath.Join(mRoot, "proc"),
+		SysRoot:  filepath.Join(mRoot, "sys"),
+		Now:      func() time.Time { return now },
+	})
+	defer mgr.Close()
+	snap := mgr.Collect(context.Background(), metrics.CollectOptions{WAN: "ppp0 eth3", LAN: "br0"})
+	if len(snap.Network.WANs) != 2 || snap.Network.WANs[0] != "ppp0" || snap.Network.WANs[1] != "eth3" {
+		t.Fatalf("metrics.Manager Network.WANs = %v", snap.Network.WANs)
 	}
 }

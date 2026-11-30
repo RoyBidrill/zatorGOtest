@@ -396,3 +396,33 @@ func Test160CLISubcommands(t *testing.T) {
 		t.Fatalf("sni set-delete: %d %s", code, errOut)
 	}
 }
+
+func Test161IfacesAndBindfixCLI(t *testing.T) {
+	setupEnv(t)
+	zapretRoot := os.Getenv("ZAPRET2_ROOT")
+	_ = os.MkdirAll(zapretRoot, 0o755)
+	cfgPath := filepath.Join(zapretRoot, "config")
+	_ = os.WriteFile(cfgPath, []byte("#IFACE_LAN=eth0\n#IFACE_WAN=eth1\nPOLICY_EXCLUDE=0\nNFQWS2_OPT=\"\n--qnum=300\n\"\n"), 0o644)
+
+	if code, out, errOut := runCmd(t, "ifaces", "status"); code != 0 || !strings.Contains(out, `"needs_autodetect": true`) {
+		t.Fatalf("ifaces status: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if code, out, errOut := runCmd(t, "ifaces", "set", "--lan", "br0", "--wan", "ppp0 eth3", "--wan6", "ppp0", "--no-restart"); code != 0 || !strings.Contains(out, `"wan": "ppp0 eth3"`) {
+		t.Fatalf("ifaces set: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if code, out, errOut := runCmd(t, "ifaces", "set", "--lan", "br0", "--wan", "ppp0 eth3", "--clear-wan6", "--no-restart"); code != 0 || !strings.Contains(out, `"wan6": ""`) {
+		t.Fatalf("ifaces clear wan6: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if code, _, _ := runCmd(t, "ifaces", "set", "--lan", "br0", "--wan", "ppp0 ANY", "--no-restart"); code == 0 {
+		t.Fatal("ifaces set with ANY placeholder must fail")
+	}
+	if code, out, errOut := runCmd(t, "ifaces", "bindfix", "0", "--no-restart"); code != 0 || !strings.Contains(out, `"mode": "0"`) {
+		t.Fatalf("ifaces bindfix 0: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if code, out, errOut := runCmd(t, "ifaces", "bindfix"); code != 0 || !strings.Contains(out, `"mode": "0"`) {
+		t.Fatalf("ifaces bindfix status: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if code, out, errOut := runCmd(t, "ifaces", "bindfix", "auto", "--no-restart"); code != 0 || !strings.Contains(out, `"mode": "auto"`) {
+		t.Fatalf("ifaces bindfix auto: code=%d out=%s err=%s", code, out, errOut)
+	}
+}

@@ -757,3 +757,57 @@ func Test160ArtifactsBackupAndWssizeSmartApply(t *testing.T) {
 		}
 	}
 }
+
+func Test161SmartRestorePolicyAndBindfix(t *testing.T) {
+	src := newEnv(t)
+	src.seed(t)
+	write(t, src.p.ZapretConfig, oldConfig+
+		"POLICY_NAME=zapret_policy\nPOLICY_MARK=0xffffaad\nPOLICY_EXCLUDE=1\nZ2R_KEENETIC_BINDFIX=0\n")
+	info, err := src.m.Create(CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst := newEnv(t)
+	write(t, dst.p.ZapretConfig, liveConfig+
+		"POLICY_NAME=\nPOLICY_MARK=\nPOLICY_EXCLUDE=0\nZ2R_KEENETIC_BINDFIX=auto\n")
+	res, err := dst.m.RestoreFile(info.Path, RestoreOptions{Mode: ModeSmart})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(dst.p.ZapretConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{
+		"POLICY_NAME":          "zapret_policy",
+		"POLICY_MARK":          "0xffffaad",
+		"POLICY_EXCLUDE":       "1",
+		"Z2R_KEENETIC_BINDFIX": "0",
+	} {
+		if got, _ := cfg.Get(k); got != want {
+			t.Errorf("%s = %q, want %q (applied=%v)", k, got, want, res.SmartApplied)
+		}
+	}
+
+	// Пустой Z2R_KEENETIC_BINDFIX в архиве не должен затирать Z2R_KEENETIC_BINDFIX=auto в живом config.
+	srcEmpty := newEnv(t)
+	srcEmpty.seed(t)
+	write(t, srcEmpty.p.ZapretConfig, oldConfig+"Z2R_KEENETIC_BINDFIX=\n")
+	emptyInfo, err := srcEmpty.m.Create(CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstKeep := newEnv(t)
+	write(t, dstKeep.p.ZapretConfig, liveConfig+"Z2R_KEENETIC_BINDFIX=auto\n")
+	if _, err := dstKeep.m.RestoreFile(emptyInfo.Path, RestoreOptions{Mode: ModeSmart}); err != nil {
+		t.Fatal(err)
+	}
+	keptCfg, err := config.Load(dstKeep.p.ZapretConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := keptCfg.KeeneticBindfixMode(); got != "auto" {
+		t.Fatalf("empty backup Z2R_KEENETIC_BINDFIX overwrote auto: got %q", got)
+	}
+}

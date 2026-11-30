@@ -169,3 +169,33 @@ func TestDetectAlpineOpenRCContainer(t *testing.T) {
 		t.Fatal("HasOpenRCSoftlevel должен возвращать false без softlevel")
 	}
 }
+
+func TestDetectRaspbian(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "etc/os-release", "ID=raspbian\nID_LIKE=debian\nNAME=\"Raspbian GNU/Linux\"\n")
+	writeFile(t, root, "run/systemd/system/.keep", "")
+	p := Detector{Root: root, GOARCH: "arm"}.Detect()
+	if p.Kind != KindVPS || p.Hardware != HardwareNone || p.InitSystem != InitSystemd || p.OSID != "raspbian" {
+		t.Fatalf("raspbian must map to KindVPS: %+v", p)
+	}
+}
+
+func TestIsKeeneticFamily(t *testing.T) {
+	cases := []struct {
+		name string
+		plat Platform
+		want bool
+	}{
+		{"keenetic", Platform{Kind: KindEntware, Hardware: HardwareKeenetic}, true},
+		{"netcraze", Platform{Kind: KindEntware, Hardware: HardwareNetcraze}, true},
+		{"merlin", Platform{Kind: KindEntware, Hardware: HardwareMerlin}, false},
+		{"entware_plain", Platform{Kind: KindEntware, Hardware: HardwareNone}, false},
+		{"openwrt", Platform{Kind: KindOpenWRT, Hardware: HardwareKeenetic}, false},
+		{"vps", Platform{Kind: KindVPS, InitSystem: InitOpenRC, OSID: "alpine"}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.plat.IsKeeneticFamily(); got != tc.want {
+			t.Errorf("%s: IsKeeneticFamily = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

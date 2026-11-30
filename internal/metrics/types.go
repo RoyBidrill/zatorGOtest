@@ -89,6 +89,7 @@ type NetworkStats struct {
 	Available  bool        `json:"available"`
 	Selected   string      `json:"selected"`
 	WAN        string      `json:"wan"`
+	WANs       []string    `json:"wans,omitempty"`
 	LAN        string      `json:"lan"`
 	Interfaces []IfaceStat `json:"interfaces"`
 }

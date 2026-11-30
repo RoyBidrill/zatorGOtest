@@ -148,6 +148,9 @@ func (a *App) ApplyZapretRuntime() (fwHook string, err error) {
 	}
 	_ = a.SyncCustomDHooks(cfg)
 	_ = a.ensureHostlistPlaceholders()
+	if _, err := a.SyncKeeneticInit(); err != nil {
+		return "", fmt.Errorf("keenetic init: %w", err)
+	}
 	_ = a.deployNfqwsWatchdog()
 	a.SyncAutoLockedPersist()
 	// Package B: подтянуть googlevideo-ipv4 (best-effort, уважает TTL).

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/AloofLibra/zator/internal/netiface"
 	"github.com/AloofLibra/zator/internal/paths"
 	"github.com/AloofLibra/zator/internal/platform"
 )
@@ -81,10 +82,18 @@ func (c *Config) Validate() error {
 
 // App — общий контекст: пути, платформа и конфигурация.
 type App struct {
-	Paths      paths.Paths
-	Platform   platform.Platform
-	ConfigPath string // путь к zator.json
-	Config     Config
+	Paths         paths.Paths
+	Platform      platform.Platform
+	ConfigPath    string // путь к zator.json
+	Config        Config
+	IfaceDetector *netiface.Detector
+}
+
+func (a *App) ifaceDetector() netiface.Detector {
+	if a != nil && a.IfaceDetector != nil {
+		return *a.IfaceDetector
+	}
+	return netiface.Detector{}
 }
 
 // New создаёт App с раскладкой из переменных окружения, определённой

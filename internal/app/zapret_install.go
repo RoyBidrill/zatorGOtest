@@ -83,6 +83,9 @@ func (a *App) InstallZapret(ctx context.Context, opts InstallZapretOptions) (*za
 	if err := a.syncAssets(); err != nil {
 		return res, fmt.Errorf("ресурсы zator: %w", err)
 	}
+	if _, err := a.SyncKeeneticInit(); err != nil {
+		return res, fmt.Errorf("keenetic init: %w", err)
+	}
 	lan, wan, ifaceErr := a.ApplyDetectedIfaces()
 	if ifaceErr != nil {
 		if a.isRouterHost() {
@@ -112,6 +115,9 @@ func needsZapretReinstall(plat platform.Platform, zapretRoot string) bool {
 	prof := sysprofile.Resolve(plat, sysprofile.Options{})
 	if !prof.ValidateUpstreamZapret(zapretRoot) {
 		return true
+	}
+	if plat.IsKeeneticFamily() {
+		return false
 	}
 	return legacyZapretInit(filepath.Join(zapretRoot, "init.d", "sysv", "zapret2"))
 }

@@ -50,8 +50,8 @@ func (a *App) ApplyDetectedIfaces() (lan, wan string, err error) {
 			return "", "", err
 		}
 	}
-	lan, _ = cfg.Get(config.IfaceLAN)
-	wan, _ = cfg.Get(config.IfaceWAN)
+	lan, _ = cfg.GetIface(config.IfaceLAN)
+	wan, _ = cfg.GetIface(config.IfaceWAN)
 	if lan == "" || wan == "" {
 		return lan, wan, fmt.Errorf("IFACE_LAN/WAN не заданы после автоопределения (LAN=%q WAN=%q)", lan, wan)
 	}

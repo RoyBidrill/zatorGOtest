@@ -86,8 +86,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, p params)
 	cfg, _ := s.readConfig()
 	var wan, lan string
 	if cfg != nil {
-		wan, _ = cfg.Get(config.IfaceWAN)
-		lan, _ = cfg.Get(config.IfaceLAN)
+		wan, _ = cfg.GetIface(config.IfaceWAN)
+		lan, _ = cfg.GetIface(config.IfaceLAN)
 	}
 	touchLease := p.Get("lease") != "0"
 	snap := s.metrics.Collect(r.Context(), metrics.CollectOptions{

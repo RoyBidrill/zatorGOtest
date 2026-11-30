@@ -82,6 +82,7 @@ func (a *App) Update() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
 		_, _ = a.EnsureDependencies(ctx)
+		_, _ = a.SyncKeeneticInit()
 		_, _, _ = a.ApplyDetectedIfaces()
 	}
 	return nil

@@ -125,6 +125,8 @@ func (s *Server) settingGet(ctx context.Context, cfg *config.Config, name string
 		return map[string]any{"state": v, "value": v}, nil
 	case "ifaces", "iface", "iface_wan", "interfaces":
 		return s.ifacesPayload(cfg), nil
+	case "keenetic_bindfix", "bindfix":
+		return s.keeneticBindfixPayload(cfg), nil
 	case "client_scope":
 		return s.scopesPayload(cfg), nil
 	case "update_check":

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AloofLibra/zator/internal/platform"
 	"github.com/AloofLibra/zator/internal/sweep"
 	"github.com/AloofLibra/zator/internal/zapret"
 )
@@ -184,4 +185,48 @@ func TestPostZapretVersionInsufficientStorage(t *testing.T) {
 	if body["error"] == nil {
 		t.Fatalf("expected error message in 507 response, got %+v", body)
 	}
+}
+
+func TestPostZapretVersionSyncsKeeneticInit(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	e.app.Platform = platform.Platform{
+		Kind:       platform.KindEntware,
+		InitSystem: platform.InitEntware,
+		Hardware:   platform.HardwareKeenetic,
+	}
+	e.srv.zapretInstall = func(_ context.Context, opts zapret.Options) (*zapret.Result, error) {
+		p := filepath.Join(opts.Root, "init.d", "sysv", "zapret2")
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		_ = os.WriteFile(p, []byte("#!/bin/sh\n# upstream\n"), 0o755)
+		return &zapret.Result{
+			Root:    opts.Root,
+			Source:  opts.Source,
+			Version: opts.Version,
+			ArchDir: "linux-mipsle",
+		}, nil
+	}
+
+	resp, body := e.post("/api/settings", "setting", "zapret_version", "source", "official", "version", "1.0.7", "restart", "0")
+	wantOK(t, resp, body)
+
+	got, err := os.ReadFile(filepath.Join(e.app.Paths.ZapretRoot, "init.d", "sysv", "zapret2"))
+	if err != nil {
+		t.Fatalf("read synced init: %v", err)
+	}
+	if !stringsContains(string(got), "z2r_bindfix_wanted") {
+		t.Fatalf("expected Keenetic bindfix init after zapret version install, got:\n%s", got)
+	}
+}
+
+func stringsContains(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexString(s, sub) >= 0)
+}
+
+func indexString(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
 }

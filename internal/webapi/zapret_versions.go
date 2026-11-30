@@ -172,6 +172,11 @@ func (s *Server) postZapretVersion(r *http.Request, p params) (map[string]any, e
 		s.app.Config.ZapretSource = string(src)
 		_ = s.app.Save()
 	}
+	if s.app != nil {
+		if _, err := s.app.SyncKeeneticInit(); err != nil {
+			return nil, errf(http.StatusInternalServerError, "Keenetic init: "+err.Error())
+		}
+	}
 
 	restarted := false
 	if p.Get("restart") != "0" && s.svc != nil {

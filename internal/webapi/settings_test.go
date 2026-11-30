@@ -14,6 +14,7 @@ import (
 	"github.com/AloofLibra/zator/internal/googlevideo"
 	"github.com/AloofLibra/zator/internal/netcheck"
 	"github.com/AloofLibra/zator/internal/orchestra"
+	"github.com/AloofLibra/zator/internal/platform"
 	"github.com/AloofLibra/zator/internal/provider"
 	"github.com/AloofLibra/zator/internal/sweep"
 	"github.com/AloofLibra/zator/internal/telemetry"
@@ -1009,5 +1010,34 @@ func TestVersionConfigUpdatePending(t *testing.T) {
 	writeCfg(defPath, "", baseTime.Add(5*time.Second))
 	if !getPending() {
 		t.Fatal("missing headers with newer template mtime should mark template pending")
+	}
+}
+
+func TestKeeneticBindfixGetAndPost(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	e.app.Platform = platform.Platform{
+		Kind:       platform.KindEntware,
+		InitSystem: platform.InitEntware,
+		Hardware:   platform.HardwareKeenetic,
+	}
+
+	resp, out := e.get("/cgi-bin/settings.cgi?setting=keenetic_bindfix")
+	wantStatus(t, resp, http.StatusOK)
+	if out["mode"] != "auto" || out["keenetic"] != true {
+		t.Fatalf("default keenetic_bindfix = %+v", out)
+	}
+
+	resp, _ = e.post("/cgi-bin/settings.cgi", "setting", "keenetic_bindfix", "value", "invalid", "restart", "0")
+	wantStatus(t, resp, http.StatusBadRequest)
+
+	for _, wantMode := range []string{"0", "1", "auto"} {
+		resp, out = e.post("/cgi-bin/settings.cgi", "setting", "keenetic_bindfix", "value", wantMode, "restart", "0")
+		wantOK(t, resp, out)
+		if out["mode"] != wantMode || out["value"] != wantMode {
+			t.Fatalf("after set %s: got %+v", wantMode, out)
+		}
+	}
+	if !strings.Contains(e.zapretConfig(), "Z2R_KEENETIC_BINDFIX=auto") {
+		t.Fatalf("config missing Z2R_KEENETIC_BINDFIX=auto:\n%s", e.zapretConfig())
 	}
 }
