@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/AloofLibra/zator/internal/netiface"
 	"github.com/AloofLibra/zator/internal/paths"
 	"github.com/AloofLibra/zator/internal/platform"
+	"github.com/AloofLibra/zator/internal/validator"
 )
 
 const (
@@ -90,6 +92,8 @@ type App struct {
 	IfaceDetector *netiface.Detector
 
 	validatorRunning atomic.Bool
+	validatorMu      sync.Mutex
+	validatorWorker  *validator.Worker
 }
 
 func (a *App) ifaceDetector() netiface.Detector {

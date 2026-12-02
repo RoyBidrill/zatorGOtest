@@ -53,12 +53,15 @@ const profileFilter = ref<number>(0)
 const onlyFailures = ref(false)
 const lockTab = ref<LockTab>('bypass')
 const togglingDirect = ref(false)
+const togglingBgProbe = ref(false)
 const resettingHost = ref('')
 
 let pollTimer: number | null = null
 let activeController: AbortController | null = null
 
 const directCheck = computed(() => payload.value?.direct_check !== false)
+const bgProbeEnabled = computed(() => payload.value?.bg_probe_enabled !== false)
+const bgProbe = computed(() => payload.value?.bg_probe ?? null)
 const autoModeOn = computed(() => Boolean(payload.value?.auto_mode))
 const isReady = computed(() => Boolean(payload.value?.ready))
 
@@ -239,6 +242,8 @@ function eventMessage(ev: AutorotationAutoEvent): string {
       return `Автолок #${ev.strategy} снят${reasonSuffix} — пробуем ${next || '#1'}`
     case 'blocked_skip':
       return `Стратегия #${ev.strategy} исключена — переход на ${next || '#1'}`
+    case 'bg_probe_queued':
+      return `Отправлен в фоновый подбор (стратегия ${next || '#1'})`
     default:
       return `${ev.event} · #${ev.strategy}${next ? ` → ${next}` : ''}${reasonSuffix}`
   }
@@ -292,6 +297,22 @@ async function toggleDirectCheck() {
     showToast((e as Error).message, 'error')
   } finally {
     togglingDirect.value = false
+  }
+}
+
+async function toggleBgProbe() {
+  const next = !bgProbeEnabled.value
+  togglingBgProbe.value = true
+  try {
+    await withBusy('ar-bgprobe', async () => {
+      await autorotation.setBgProbe(next)
+      showToast(`Фоновый подбор стратегий: ${next ? 'включён' : 'выключен'}`)
+      await fetchStatus(false)
+    })
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  } finally {
+    togglingBgProbe.value = false
   }
 }
 
@@ -412,7 +433,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="ar-page">
+  <section class="page-stack ar-page">
     <section class="panel ar-hero-panel">
       <div class="panel-h">
         <div class="ar-title-block">
@@ -440,6 +461,19 @@ onBeforeUnmount(() => {
           >
             Проверка #0: {{ directCheck ? 'вкл' : 'выкл' }}
           </button>
+          <button
+            type="button"
+            class="chip ar-chip-btn"
+            :class="{ on: bgProbeEnabled }"
+            :disabled="busyActive || togglingBgProbe"
+            title="Фоновый активный подбор рабочей TLS-стратегии для P1/P3/P4 без повторных обновлений страницы"
+            @click="toggleBgProbe"
+          >
+            Фоновый подбор: {{ bgProbeEnabled ? 'вкл' : 'выкл' }}
+          </button>
+          <span v-if="bgProbe?.active" class="chip on">
+            Подбор: {{ bgProbe.active.host }} (#{{ bgProbe.active.strategy }}, {{ bgProbe.active.attempt }}/{{ bgProbe.active.total }}<template v-if="bgProbe.queue_len > 0"> +{{ bgProbe.queue_len }}</template>)
+          </span>
           <button
             type="button"
             class="ghost compact-btn"
@@ -788,7 +822,7 @@ onBeforeUnmount(() => {
         </section>
       </div>
     </template>
-  </div>
+  </section>
 </template>
 
 <style scoped>

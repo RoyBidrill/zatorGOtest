@@ -93,11 +93,19 @@ askey<TAB>hostkey<TAB>strategy<TAB>source
 | `#Z2R_AUTO_FALLBACK_WAS` | `0 \| 1` | Был ли включён ручной fallback до активации автоподбора |
 | `#Z2R_AUTO_PROFILES` | например `3,4,9` | Активный набор профилей автоподбора |
 | `#Z2R_AUTO_DIRECT` | `1 \| 0` | Проверка прямого доступа (`direct_first=1`) для **P3** и **P9** |
+| `#Z2R_AUTO_BG_PROBE` | `1 \| 0` | Фоновый активный подбор TLS-стратегий (**P1**, **P3**, **P4**, по умолчанию `1`) |
+
+### Фоновый активный подбор (`#Z2R_AUTO_BG_PROBE`)
+
+- **Назначение**: если запрос пользователя не прошёл (например, `#0 → #1` в P3), домен ставится в фоновую очередь `/tmp/z2r-strategy-validation/bgprobe.<id>` (`bg_probe_queued`), чтобы подобрать рабочую стратегию в фоне без постоянного обновления страницы браузера.
+- **Область действия и изоляция**: работает только для TLS-профилей **P1, P3, P4** в общем (`default`) scope и строго в **1 поток** (очередь до `16` доменов в RAM). Для каждой пробы Go открывает TCP-сокет, записывает `(sport, src_ip) -> strategy` в `/tmp/z2r-strategy-validation/probe_override.tsv`, и Lua применяет тестовую стратегию **только** на этот эфемерный сокет (без изменения `hrec`, SLM, метрик и пользовательского трафика).
+- **Оптимизация для слабого роутера**: 1 DNS-резолв на домен (с отсечением DNS-заглушек), приоритетная проверка top-3 популярных локов профиля (transfer learning), таймауты `connect=1.5 с / TLS=2.0 с / total=3.0 с` с паузой `80 мс` между шагами, ранний выход после `3` TCP-ошибок подряд, `30`-минутный негативный кулдаун в RAM (`<= 256` доменов, `0` записей на flash). При успешном открытии домена трафиком пользователя активная фоновая проба немедленно отменяется.
+- **Переключение на лету**: `POST /api/autorotation` (`action=set_bg_probe`, `enabled=1|0`) обновляет `#Z2R_AUTO_BG_PROBE` и `/tmp/z2r-strategy-validation/bgprobe.disabled` без перезапуска `zapret2`.
 
 HTTP API (подробная таблица всех эндпоинтов — в [`API.md`](API.md)):
 
-- `GET /api/autorotation?touch=1` — текущее состояние (`ready`, `auto_mode`, `active_profiles`, `auto_mode_profiles`, `auto_save`, `auto_locks_enabled`, `gv_pop_locks_enabled`, `direct_check`, `metrics_mode`, `lua_ready`, `zapret2_running`, `validator_running`, `locks`, `blocked`, `auto_events`, `probes`).
-- `POST /api/autorotation` — `action=remove_lock` (`askey`, `scope`, `host`), `action=clear_locks` (опционально `askey`, `scope`), `action=block_strategy` (`askey`, `host`, `strategy`, опционально `scope` — исключает стратегию в `auto_blocked.tsv`, сбрасывает автолок и переводит `nfqws2` на следующую стратегию без перезапуска) и `action=clear_blocks` (опционально `askey`, `scope`, `host`, `strategy` — снимает исключения). Все действия синхронизируют `/tmp` и flash-копию (`state/orchestra/`) и горячо перезагружаются в работающем `nfqws2`.
+- `GET /api/autorotation?touch=1` — текущее состояние (`ready`, `auto_mode`, `active_profiles`, `auto_mode_profiles`, `auto_save`, `auto_locks_enabled`, `gv_pop_locks_enabled`, `direct_check`, `bg_probe_enabled`, `bg_probe`, `metrics_mode`, `lua_ready`, `zapret2_running`, `validator_running`, `locks`, `blocked`, `auto_events`, `probes`).
+- `POST /api/autorotation` — `action=set_bg_probe` (`enabled=1|0`), `action=remove_lock` (`askey`, `scope`, `host`), `action=clear_locks` (опционально `askey`, `scope`), `action=block_strategy` (`askey`, `host`, `strategy`, опционально `scope` — исключает стратегию в `auto_blocked.tsv`, сбрасывает автолок и переводит `nfqws2` на следующую стратегию без перезапуска) и `action=clear_blocks` (опционально `askey`, `scope`, `host`, `strategy` — снимает исключения). Все действия синхронизируют `/tmp` и flash-копию (`state/orchestra/`) и горячо перезагружаются в работающем `nfqws2`.
 - `POST /api/settings` — переключение параметров `setting=auto_mode_state`, `auto_mode_profiles`, `auto_mode_direct`.
 
 ---
@@ -110,6 +118,7 @@ HTTP API (подробная таблица всех эндпоинтов — в
 | Сбор телеметрии и `snapshot.tsv` | `assets/lua/metrics-tap.lua` |
 | Вызов фонового валидатора из Lua | `assets/lua/strategy-validator.sh` |
 | Демон фоновой HTTPS-проверки и `history.tsv` | `internal/validator/validator.go` |
+| Фоновый активный подбор стратегий (P1/P3/P4) | `internal/validator/bgprobe.go` |
 | Персистентность `auto_locked.tsv` на flash (`30 мин`) | `internal/app/auto_locked_persist.go` |
 | Миграции маркеров `#Z2R_AUTO_*` | `internal/config/migrate_pkg_a.go` |
 | Чтение метрик и `auto_events` | `internal/metrics/lua_reader.go` |

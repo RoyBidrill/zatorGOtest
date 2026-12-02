@@ -92,10 +92,12 @@ func (s *Server) autorotationPayload(ctx context.Context, p params) map[string]a
 	activeProfiles := []int{}
 	autoModeProfiles := []int{}
 	directCheck := true
+	bgProbeEnabled := true
 	if cfg != nil {
 		activeProfiles = nonNilInts(cfg.ActiveAutoProfiles())
 		autoModeProfiles = nonNilInts(cfg.AutoModeProfiles())
 		directCheck = cfg.AutoDirectCheck()
+		bgProbeEnabled = cfg.AutoBgProbe()
 	}
 
 	ms := s.metricsSettingsPayload(cfg)
@@ -140,6 +142,9 @@ func (s *Server) autorotationPayload(ctx context.Context, p params) map[string]a
 		}
 	}
 
+	bgProbe := s.app.BgProbeSnapshot()
+	bgProbe.Enabled = bgProbeEnabled
+
 	return map[string]any{
 		"ok":                      true,
 		"ready":                   ready,
@@ -150,6 +155,8 @@ func (s *Server) autorotationPayload(ctx context.Context, p params) map[string]a
 		"auto_locks_enabled":      true,
 		"gv_pop_locks_enabled":    s.app.GooglevideoAutoLocksEnabled(),
 		"direct_check":            directCheck,
+		"bg_probe_enabled":        bgProbeEnabled,
+		"bg_probe":                bgProbe,
 		"metrics_mode":            ms.EffectiveMode,
 		"metrics_configured_mode": ms.Mode,
 		"lua_ready":               ms.LuaReady,
@@ -204,9 +211,43 @@ func parseProfileAskey(raw string) (string, error) {
 	return strconv.Itoa(id), nil
 }
 
+func parseBgProbeEnabledParam(p params) (bool, error) {
+	raw := strings.TrimSpace(strings.ToLower(p.Get("enabled")))
+	if raw == "" {
+		raw = strings.TrimSpace(strings.ToLower(p.Get("value")))
+	}
+	switch raw {
+	case "1", "true", "on", "yes":
+		return true, nil
+	case "0", "false", "off", "no":
+		return false, nil
+	default:
+		return false, errf(http.StatusBadRequest, "Некорректное значение enabled: "+raw)
+	}
+}
+
 func (s *Server) autorotationAction(p params) (map[string]any, error) {
 	action := strings.TrimSpace(p.Get("action"))
 	switch action {
+	case "set_bg_probe":
+		on, err := parseBgProbeEnabledParam(p)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.editConfigs(func(c *config.Config) error {
+			return c.SetAutoBgProbeMarker(on)
+		}); err != nil {
+			return nil, err
+		}
+		s.app.SetBgProbeEnabled(on)
+		snap := s.app.BgProbeSnapshot()
+		snap.Enabled = on
+		return map[string]any{
+			"ok":               true,
+			"bg_probe_enabled": on,
+			"bg_probe":         snap,
+		}, nil
+
 	case "remove_lock":
 		askey, err := parseProfileAskey(p.Get("askey"))
 		if err != nil {
@@ -225,6 +266,9 @@ func (s *Server) autorotationAction(p params) (map[string]any, error) {
 		removed, err := s.app.RemoveAutoLock(askey, scope, host)
 		if err != nil {
 			return nil, errf(http.StatusInternalServerError, "Не удалось сбросить автолок: "+err.Error())
+		}
+		if scope == orchestra.ScopeDefault {
+			s.app.CancelBgProbe(askey, host)
 		}
 		return map[string]any{"ok": true, "removed": removed}, nil
 
@@ -245,6 +289,9 @@ func (s *Server) autorotationAction(p params) (map[string]any, error) {
 		removedCount, err := s.app.ClearAutoLocks(askey, scope)
 		if err != nil {
 			return nil, errf(http.StatusInternalServerError, "Не удалось очистить автолоки: "+err.Error())
+		}
+		if scope == "" || scope == orchestra.ScopeDefault {
+			s.app.CancelBgProbe(askey, "")
 		}
 		return map[string]any{"ok": true, "removed": removedCount}, nil
 	case "block_strategy":
@@ -269,6 +316,27 @@ func (s *Server) autorotationAction(p params) (map[string]any, error) {
 		removed, err := s.app.BlockAndResetAutoLock(askey, scope, host, strat)
 		if err != nil {
 			return nil, errf(http.StatusInternalServerError, "Не удалось исключить стратегию: "+err.Error())
+		}
+		if scope == orchestra.ScopeDefault {
+			s.app.CancelBgProbe(askey, host)
+			if askey == "1" || askey == "3" || askey == "4" {
+				cfg, _ := s.readConfig()
+				if cfg == nil || cfg.AutoBgProbe() {
+					maxStrat := 44
+					if cfg != nil {
+						if blk, ok := cfg.AutoBlock(askey); ok && blk.MaxStrategy() > 0 {
+							maxStrat = blk.MaxStrategy()
+						}
+					}
+					s.app.EnqueueBgProbe(validator.BgProbeTask{
+						AsKey:        askey,
+						HostKey:      host,
+						Host:         host,
+						MaxStrategy:  maxStrat,
+						HintStrategy: strat + 1,
+					})
+				}
+			}
 		}
 		return map[string]any{"ok": true, "removed": removed}, nil
 	case "clear_blocks":

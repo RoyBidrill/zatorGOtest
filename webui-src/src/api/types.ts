@@ -846,6 +846,24 @@ export interface AutorotationProbeEntry {
   error?: string
 }
 
+export interface BgProbeActive {
+  askey: string
+  profile: number
+  hostkey: string
+  host: string
+  attempt: number
+  total: number
+  strategy: number
+  started_at: number
+}
+
+export interface BgProbeSnapshot {
+  enabled: boolean
+  active?: BgProbeActive
+  queue_len: number
+  queue?: string[]
+}
+
 export interface AutorotationPayload {
   ok: boolean
   ready: boolean
@@ -856,6 +874,8 @@ export interface AutorotationPayload {
   auto_locks_enabled: boolean
   gv_pop_locks_enabled?: boolean
   direct_check?: boolean
+  bg_probe_enabled?: boolean
+  bg_probe?: BgProbeSnapshot
   metrics_mode: string
   metrics_configured_mode: string
   lua_ready: boolean

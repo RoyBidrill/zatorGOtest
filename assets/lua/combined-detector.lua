@@ -1378,6 +1378,10 @@ end
 -- exclusively in strategy-validator.sh.
 local VALIDATOR_REQUEST_PREFIX = "/tmp/z2r-strategy-validation/request."
 local VALIDATOR_RESULT_PREFIX = "/tmp/z2r-strategy-validation/result."
+local BG_PROBE_REQUEST_PREFIX = "/tmp/z2r-strategy-validation/bgprobe."
+local BG_PROBE_DISABLED_PATH = "/tmp/z2r-strategy-validation/bgprobe.disabled"
+local BG_PROBE_OVERRIDE_PATH = "/tmp/z2r-strategy-validation/probe_override.tsv"
+local BG_PROBE_PROFILES = { ["1"] = true, ["3"] = true, ["4"] = true }
 local VALIDATOR_PATH_CACHE = {}
 local validator_seq = 0
 
@@ -1506,6 +1510,109 @@ local function validator_enqueue(hrec, desync, hostkey, strategy)
     }
     emit_auto_metric(slm_askey, hostkey, strategy, "validate_start", 0, "https_probe")
     DLOG("circular_quality: validator request id=" .. id .. " host=" .. hostkey .. " strategy=" .. strategy)
+    return true
+end
+
+local function bg_probe_pkt_src_ip(desync)
+    local dis = desync and desync.dis
+    if type(dis) ~= "table" then return nil end
+    local raw = (dis.ip and dis.ip.ip_src) or (dis.ip6 and dis.ip6.ip6_src)
+    if not raw then return nil end
+    if type(ntop) == "function" then
+        local ok, ip = pcall(ntop, raw)
+        if ok and type(ip) == "string" and ip ~= "" then
+            return ip
+        end
+    end
+    if type(raw) == "string" and #raw >= 7 then
+        return raw
+    end
+    return nil
+end
+
+local function bg_probe_override_match(askey, hostkey, scope, desync, max_strat)
+    if not BG_PROBE_PROFILES[askey] or scope ~= "default" or not hostkey or hostkey == "" then
+        return nil
+    end
+    local sport = desync and desync.dis and desync.dis.tcp and tonumber(desync.dis.tcp.th_sport)
+    if not sport or sport <= 0 then return nil end
+    local src_ip = bg_probe_pkt_src_ip(desync)
+    if not src_ip or src_ip == "" then return nil end
+
+    -- Direct io.open without 1s mtime cache: Go swaps strategies multiple times per second.
+    local f = io.open(BG_PROBE_OVERRIDE_PATH, "r")
+    if not f then return nil end
+    local line = f:read("*l")
+    f:close()
+    if not line then return nil end
+
+    local p_as, p_host, p_strat, p_sport, p_srcip, p_deadline =
+        line:match("^([^\t]+)\t([^\t]+)\t(%d+)\t(%d+)\t([^\t]+)\t(%d+)$")
+    if not p_as then return nil end
+    local deadline = tonumber(p_deadline)
+    if not deadline or os.time() > deadline then return nil end
+    if p_as ~= askey or p_host ~= hostkey then return nil end
+    if tonumber(p_sport) ~= sport or p_srcip ~= src_ip then return nil end
+    local strat = tonumber(p_strat)
+    if not strat or strat < 1 or strat > (tonumber(max_strat) or 0) then return nil end
+    return strat
+end
+
+local function bg_probe_enqueue(hrec, desync, hostkey, failed_strategy)
+    local worker = desync and desync.arg and validator_path(desync.arg.validator)
+    if not worker then return false end
+    local askey = tostring(desync.arg.key or "")
+    if not BG_PROBE_PROFILES[askey] then return false end
+    local scope = type(desync_client_scope) == "function" and desync_client_scope(desync) or "default"
+    if scope ~= "default" then return false end
+
+    local df = io.open(BG_PROBE_DISABLED_PATH, "r")
+    if df then
+        df:close()
+        return false
+    end
+
+    local hostname = hrec.validator_hostname or (desync.track and desync.track.hostname)
+    if not validator_token(askey) or not validator_token(hostkey) or not validator_hostname(hostname) then
+        return false
+    end
+
+    local now = os.time()
+    if hrec.bg_probe_last_ts and (now - hrec.bg_probe_last_ts) < 60 then
+        return false
+    end
+
+    local max_strat = tonumber(hrec.ctstrategy) or 0
+    if max_strat < 1 then return false end
+
+    local blocked = {}
+    if type(slm_is_blocked) == "function" then
+        for s = 1, max_strat do
+            if slm_is_blocked(askey, hostkey, s, scope) then
+                blocked[#blocked + 1] = tostring(s)
+            end
+        end
+    end
+    local blocked_csv = (#blocked > 0) and table.concat(blocked, ",") or "-"
+    local hint = tonumber(hrec.nstrategy) or 1
+
+    validator_seq = validator_seq + 1
+    local id = tostring(now) .. string.format("%06d", validator_seq % 1000000)
+    local request_path = BG_PROBE_REQUEST_PREFIX .. id
+    local tmp_path = request_path .. ".tmp"
+    local f = io.open(tmp_path, "w")
+    if not f then return false end
+    f:write(id, "\t", askey, "\t", hostkey, "\t", hostname, "\t",
+            tostring(max_strat), "\t", tostring(hint), "\t", blocked_csv, "\n")
+    f:close()
+    if not os.rename(tmp_path, request_path) then
+        os.remove(tmp_path)
+        return false
+    end
+
+    hrec.bg_probe_last_ts = now
+    emit_auto_metric(askey, hostkey, failed_strategy, "bg_probe_queued", hint, "")
+    DLOG("circular_quality: bg_probe request id=" .. id .. " askey=" .. askey .. " host=" .. hostkey)
     return true
 end
 
@@ -1680,6 +1787,37 @@ function circular_quality(ctx, desync)
                 if not instance then break end
                 local strat_arg = instance.arg.strategy
                 if strat_arg and (strat_arg == target_str or tonumber(strat_arg) == manual_locked) then
+                    verdict = blob_override_execute(desync, verdict, instance, desync.arg.key)
+                end
+            end
+            return verdict
+        end
+    end
+
+    -- Background active prober socket isolation: applies override strategy only to the exact
+    -- (th_sport, src_ip) socket used by Go bgprobe for TLS ClientHello on P1/P3/P4 default scope,
+    -- without touching hrec, SLM, detectors, rotation, validator, or metrics.
+    local crec_early = desync.track and automate_conn_record(desync) or nil
+    if crec_early then
+        if crec_early.bg_probe == nil and not crec_early.bg_probe_checked and desync.outgoing and desync.l7payload == "tls_client_hello" then
+            crec_early.bg_probe_checked = true
+            local matched = bg_probe_override_match(askey_now, hostkey, scope, desync, hrec.ctstrategy)
+            if matched then
+                crec_early.bg_probe = matched
+            end
+        end
+        if crec_early.bg_probe then
+            if (not desync.outgoing and desync.arg.allow_in_desync ~= "1") or (tcp and (not payload or #payload == 0)) then
+                if desync.plan then plan_clear(desync) end
+                return VERDICT_PASS
+            end
+            local verdict = VERDICT_PASS
+            local target_str = tostring(crec_early.bg_probe)
+            while true do
+                local instance = plan_instance_pop(desync)
+                if not instance then break end
+                local strat_arg = instance.arg.strategy
+                if strat_arg and (strat_arg == target_str or tonumber(strat_arg) == crec_early.bg_probe) then
                     verdict = blob_override_execute(desync, verdict, instance, desync.arg.key)
                 end
             end
@@ -2024,6 +2162,7 @@ function circular_quality(ctx, desync)
                     end
                     DLOG("circular_quality: rotate to strategy " .. hrec.nstrategy .. " [" .. slm_get_stats(desync.arg.key, hostkey, scope) .. "]")
                     emit_auto_metric(desync.arg.key, hostkey, start_strat, "rotate", hrec.nstrategy, crec.fail_reason or "fail")
+                    bg_probe_enqueue(hrec, desync, hostkey, start_strat)
                     -- Полный круг без лока на профиле 2 → смена TLS blob профиля (throttle).
                     if askey_str == "2" and hrec.nstrategy == (hrec.gv_seed_strategy or start_strat) then
                         hrec.gv_full_cycles = (hrec.gv_full_cycles or 0) + 1

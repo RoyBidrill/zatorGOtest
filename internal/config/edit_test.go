@@ -620,3 +620,32 @@ func TestEnsureAutoDirectCheck(t *testing.T) {
 		t.Errorf("AUTO_3 должен получить :direct_first=0:\n%s", b3.Text())
 	}
 }
+
+func TestAutoBgProbeMarker(t *testing.T) {
+	c := Parse("#Z2R_AUTO_MODE=1\n#Z2R_AUTO_PROFILES=3,4,9\n")
+	if !c.AutoBgProbe() {
+		t.Fatal("AutoBgProbe по умолчанию должен быть true")
+	}
+	if err := c.SetAutoBgProbeMarker(false); err != nil {
+		t.Fatal(err)
+	}
+	if c.AutoBgProbe() {
+		t.Error("AutoBgProbe остался true после выключения")
+	}
+	reparsed := reparse(t, c)
+	if reparsed.AutoBgProbe() {
+		t.Error("AutoBgProbe не сохранился false после reparse")
+	}
+	if !strings.Contains(reparsed.String(), "#Z2R_AUTO_BG_PROBE=0") {
+		t.Errorf("отсутствует маркер #Z2R_AUTO_BG_PROBE=0:\n%s", reparsed.String())
+	}
+	if err := reparsed.SetAutoBgProbeMarker(true); err != nil {
+		t.Fatal(err)
+	}
+	if !reparsed.AutoBgProbe() {
+		t.Error("AutoBgProbe не включился обратно")
+	}
+	if !strings.Contains(reparsed.String(), "#Z2R_AUTO_BG_PROBE=1") {
+		t.Errorf("отсутствует маркер #Z2R_AUTO_BG_PROBE=1:\n%s", reparsed.String())
+	}
+}

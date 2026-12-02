@@ -503,7 +503,12 @@ do
     mock_time = 4003
     rdesync.plan = make_plan(4)
     circular_quality(nil, rdesync)
-    assert_true("auto_metric_rotate", #captured >= 1 and captured[#captured].event == "rotate" and captured[#captured].reason == "stall" and captured[#captured].strategy == 1 and captured[#captured].next_strategy == 2)
+    local rotate_evt
+    for _, e in ipairs(captured) do
+        if e.event == "rotate" then rotate_evt = e end
+    end
+    assert_true("auto_metric_rotate", rotate_evt ~= nil and rotate_evt.reason == "stall" and rotate_evt.strategy == 1 and rotate_evt.next_strategy == 2)
+    assert_true("auto_metric_bg_probe_queued", captured[#captured] and captured[#captured].event == "bg_probe_queued" and captured[#captured].strategy == 1 and captured[#captured].next_strategy == 2)
 
     -- Trigger validator_enqueue (validate_start) -> validator OK -> validate_ok.
     mock_time = 4005
@@ -1148,6 +1153,191 @@ do
     p2.plan = make_plan(4)
     circular_quality(nil, p2)
     eq("direct_second_stall_rotates_1", track_s0._hrec and track_s0._hrec.nstrategy, 1)
+end
+
+-- 10o. bg_probe socket isolation: probe_override.tsv applies override strategy ONLY to matching
+-- (th_sport, ip_src) connection on P1/P3/P4 default scope without touching hrec/SLM/metrics,
+-- while concurrent user connection on another sport uses normal hrec.nstrategy.
+do
+    mock_time = 9000
+    vfs = {}
+    local executed_strats = {}
+    local orig_blob_exec = blob_override_execute
+    blob_override_execute = function(desync, verdict, instance, ...)
+        table.insert(executed_strats, tonumber(instance.arg.strategy))
+        return orig_blob_exec(desync, verdict, instance, ...)
+    end
+    local orig_auto = z2r_metrics_auto
+    local probe_metrics = {}
+    z2r_metrics_auto = function(host, prof, strat, ev, next_s, reason)
+        table.insert(probe_metrics, ev)
+    end
+
+    vfs["/tmp/z2r-strategy-validation/probe_override.tsv"] = {
+        data = "3\tbg-iso.example\t17\t45123\t192.168.1.31\t9005\n",
+        mtime = mock_time,
+    }
+    local function make_tls_plan_20()
+        local p = {}
+        for s = 1, 20 do
+            p[#p + 1] = { func = function() end, arg = { strategy = tostring(s) } }
+        end
+        return p
+    end
+    local arg_iso = {
+        key = "3", fails = "1", stall_out = "1", stall_min_sec = "2",
+        failure_detector = "combined_failure_detector",
+        success_detector = "combined_success_detector",
+        validator = "/opt/zator/lua/strategy-validator.sh",
+    }
+
+    -- Probe socket (sport=45123, src=192.168.1.31) must execute strategy #17 even though hrec is uninitialized/at #1.
+    local track_probe = { hostname = "bg-iso.example", pos = { direct = { pcounter = 1 }, reverse = { pcounter = 0 } } }
+    local d_probe = {
+        outgoing = true, l7proto = "tls", l7payload = "tls_client_hello",
+        arg = arg_iso,
+        dis = { tcp = { th_flags = 0x18, th_sport = 45123 }, ip = { ip_src = "192.168.1.31" }, payload = "CH_PROBE" },
+        track = track_probe,
+        plan = make_tls_plan_20(),
+    }
+    executed_strats = {}
+    circular_quality(nil, d_probe)
+    eq("bg_probe_executes_override_17", #executed_strats == 1 and executed_strats[1], 17)
+    eq("bg_probe_does_not_init_hrec_nstrategy", track_probe._hrec and track_probe._hrec.nstrategy, nil)
+    eq("bg_probe_no_metrics_emitted", #probe_metrics, 0)
+
+    -- Incoming ServerHello on the same probe socket is also isolated (no plan execution, no SLM record).
+    local d_probe_in = {
+        outgoing = false, l7proto = "tls", l7payload = "tls_server_hello",
+        arg = arg_iso,
+        dis = { tcp = { th_flags = 0x18, th_sport = 80 }, ip = { ip_src = "1.2.3.4" }, payload = string.rep("S", 1600) },
+        track = track_probe,
+        plan = make_tls_plan_20(),
+    }
+    executed_strats = {}
+    circular_quality(nil, d_probe_in)
+    eq("bg_probe_incoming_isolated_count", #executed_strats, 0)
+    eq("bg_probe_incoming_no_slm_success", slm_get_stats("3", "bg-iso.example", "default"), "no data")
+
+    -- Concurrent user socket (different th_sport=55001) runs normal strategy #1 and does NOT pick up #17.
+    local track_user = { hostname = "bg-iso.example", _hrec = track_probe._hrec, pos = { direct = { pcounter = 1 }, reverse = { pcounter = 0 } } }
+    local d_user = {
+        outgoing = true, l7proto = "tls", l7payload = "tls_client_hello",
+        arg = arg_iso,
+        dis = { tcp = { th_flags = 0x18, th_sport = 55001 }, ip = { ip_src = "192.168.1.31" }, payload = "CH_USER" },
+        track = track_user,
+        plan = make_tls_plan_20(),
+    }
+    executed_strats = {}
+    circular_quality(nil, d_user)
+    eq("user_socket_ignores_probe_override", #executed_strats == 1 and executed_strats[1], 1)
+
+    -- Expired probe_override deadline must NOT match.
+    mock_time = 9006
+    local track_expired = { hostname = "bg-iso.example", pos = { direct = { pcounter = 1 }, reverse = { pcounter = 0 } } }
+    local d_expired = {
+        outgoing = true, l7proto = "tls", l7payload = "tls_client_hello",
+        arg = arg_iso,
+        dis = { tcp = { th_flags = 0x18, th_sport = 45123 }, ip = { ip_src = "192.168.1.31" }, payload = "CH_EXP" },
+        track = track_expired,
+        plan = make_tls_plan_20(),
+    }
+    executed_strats = {}
+    circular_quality(nil, d_expired)
+    eq("expired_probe_override_falls_back_to_1", #executed_strats == 1 and executed_strats[1], 1)
+
+    blob_override_execute = orig_blob_exec
+    z2r_metrics_auto = orig_auto
+end
+
+-- 10p. bg_probe_enqueue writes bgprobe.<id> only for P1/P3/P4 default scope, obeys 60s cooldown
+-- and stops when bgprobe.disabled exists.
+do
+    local function count_bgprobe_files()
+        local n, last_data = 0, nil
+        for k, v in pairs(vfs) do
+            if k:sub(1, 36) == "/tmp/z2r-strategy-validation/bgprobe" and not k:find("disabled", 1, true) then
+                n = n + 1
+                last_data = v.data
+            end
+        end
+        return n, last_data
+    end
+
+    local function trigger_rotate(key, host, scope_ip, t)
+        mock_time = t
+        local orig_scope = desync_client_scope
+        if scope_ip then
+            desync_client_scope = function() return scope_ip end
+        end
+        local tr = { hostname = host, pos = { direct = { pcounter = 10 }, reverse = { pcounter = 0 } } }
+        local arg_r = {
+            key = key, fails = "1", stall_out = "1", stall_min_sec = "2",
+            failure_detector = "combined_failure_detector",
+            success_detector = "combined_success_detector",
+            validator = "/opt/zator/lua/strategy-validator.sh",
+        }
+        local d1 = {
+            outgoing = true, l7proto = "tls", l7payload = "tls_client_hello",
+            arg = arg_r, dis = { tcp = { th_flags = 0x18 }, payload = "CH" },
+            track = tr, plan = make_plan(4),
+        }
+        circular_quality(nil, d1)
+        mock_time = t + 2
+        d1.plan = make_plan(4)
+        circular_quality(nil, d1)
+        desync_client_scope = orig_scope
+        return tr._hrec
+    end
+
+    -- P3 default scope -> creates bgprobe request file.
+    vfs = {}
+    local hrec3 = trigger_rotate("3", "queue-p3.example", nil, 10000)
+    local cnt3, data3 = count_bgprobe_files()
+    eq("bgprobe_enqueued_p3_count", cnt3, 1)
+    assert_true("bgprobe_enqueued_p3_format", data3 and data3:find("\t3\tqueue-p3.example\tqueue-p3.example\t4\t2\t-\n", 1, true) ~= nil)
+
+    -- Rotating again within 60s on same hrec must respect cooldown (no second file).
+    mock_time = 10020
+    local d_cd = {
+        outgoing = true, l7proto = "tls", l7payload = "tls_client_hello",
+        arg = {
+            key = "3", fails = "1", stall_out = "1", stall_min_sec = "2",
+            failure_detector = "combined_failure_detector",
+            success_detector = "combined_success_detector",
+            validator = "/opt/zator/lua/strategy-validator.sh",
+        },
+        dis = { tcp = { th_flags = 0x18 }, payload = "CH2" },
+        track = { hostname = "queue-p3.example", _hrec = hrec3, pos = { direct = { pcounter = 10 }, reverse = { pcounter = 0 } } },
+        plan = make_plan(4),
+    }
+    circular_quality(nil, d_cd)
+    mock_time = 10022
+    d_cd.plan = make_plan(4)
+    circular_quality(nil, d_cd)
+    local cnt_cd = count_bgprobe_files()
+    eq("bgprobe_cooldown_blocks_duplicate", cnt_cd, 1)
+
+    -- P2 and P9 must NOT enqueue bgprobe.
+    vfs = {}
+    trigger_rotate("2", "sn-test.googlevideo.com", nil, 10200)
+    trigger_rotate("9", "http-test.example", nil, 10300)
+    local cnt_29 = count_bgprobe_files()
+    eq("bgprobe_skips_p2_and_p9", cnt_29, 0)
+
+    -- Non-default client scope must NOT enqueue bgprobe.
+    vfs = {}
+    trigger_rotate("3", "scoped.example", "192.168.1.99", 10400)
+    local cnt_sc = count_bgprobe_files()
+    eq("bgprobe_skips_non_default_scope", cnt_sc, 0)
+
+    -- bgprobe.disabled prevents enqueueing.
+    vfs = {
+        ["/tmp/z2r-strategy-validation/bgprobe.disabled"] = { data = "1\n", mtime = 10500 },
+    }
+    trigger_rotate("4", "discord-test.example", nil, 10500)
+    local cnt_dis = count_bgprobe_files()
+    eq("bgprobe_disabled_blocks_enqueue", cnt_dis, 0)
 end
 
 print("ok")

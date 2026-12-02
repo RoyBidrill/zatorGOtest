@@ -263,3 +263,61 @@ func TestAutorotationBlockStrategyAndClearBlocks(t *testing.T) {
 		t.Fatalf("expected 0 blocked entries after clear_blocks, got %+v", blocked)
 	}
 }
+
+func TestAutorotationBgProbeToggleAPI(t *testing.T) {
+	root := t.TempDir()
+	queueDir := filepath.Join(root, "queue")
+	t.Setenv("Z2R_VALIDATION_QUEUE", queueDir)
+
+	e := newEnv(t, envOpts{})
+	if err := os.WriteFile(e.app.Paths.ZapretConfig, []byte("#Z2R_AUTO_MODE=1\n#Z2R_AUTO_PROFILES=3,4,9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, body := e.get("/api/autorotation")
+	wantStatus(t, resp, http.StatusOK)
+	if body["bg_probe_enabled"] != true {
+		t.Fatalf("expected default bg_probe_enabled=true, got %+v", body["bg_probe_enabled"])
+	}
+	snap, _ := body["bg_probe"].(map[string]any)
+	if snap["enabled"] != true {
+		t.Fatalf("expected bg_probe.enabled=true, got %+v", snap)
+	}
+
+	// Некорректное значение -> 400.
+	resp, _ = e.post("/api/autorotation", "action", "set_bg_probe", "enabled", "maybe")
+	wantStatus(t, resp, http.StatusBadRequest)
+
+	// Выключение -> 200, маркер в конфиге + bgprobe.disabled.
+	resp, res := e.post("/api/autorotation", "action", "set_bg_probe", "enabled", "0")
+	wantStatus(t, resp, http.StatusOK)
+	if res["bg_probe_enabled"] != false {
+		t.Fatalf("expected bg_probe_enabled=false, got %+v", res)
+	}
+	rawCfg, err := os.ReadFile(e.app.Paths.ZapretConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawCfg), "#Z2R_AUTO_BG_PROBE=0") {
+		t.Fatalf("expected #Z2R_AUTO_BG_PROBE=0 in config, got:\n%s", string(rawCfg))
+	}
+	if _, err := os.Stat(filepath.Join(queueDir, "bgprobe.disabled")); err != nil {
+		t.Fatalf("expected bgprobe.disabled created: %v", err)
+	}
+
+	resp, body = e.get("/api/autorotation")
+	wantStatus(t, resp, http.StatusOK)
+	if body["bg_probe_enabled"] != false {
+		t.Fatalf("expected GET bg_probe_enabled=false after toggle, got %+v", body["bg_probe_enabled"])
+	}
+
+	// Обратное включение -> 200, маркер =1 и bgprobe.disabled удалён.
+	resp, res = e.post("/api/autorotation", "action", "set_bg_probe", "enabled", "1")
+	wantStatus(t, resp, http.StatusOK)
+	if res["bg_probe_enabled"] != true {
+		t.Fatalf("expected bg_probe_enabled=true, got %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(queueDir, "bgprobe.disabled")); !os.IsNotExist(err) {
+		t.Fatalf("expected bgprobe.disabled removed on re-enable, got err=%v", err)
+	}
+}

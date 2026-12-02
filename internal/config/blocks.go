@@ -33,6 +33,7 @@ const (
 	autoFallbackWasKey = "#Z2R_AUTO_FALLBACK_WAS="
 	autoProfilesKey    = "#Z2R_AUTO_PROFILES="
 	autoDirectKey      = "#Z2R_AUTO_DIRECT="
+	autoBgProbeKey     = "#Z2R_AUTO_BG_PROBE="
 )
 
 // AllAutoProfiles — TCP/HTTP-профили, поддерживающие авторотацию (в порядке nfqws2).
@@ -398,6 +399,61 @@ func (c *Config) SetAutoDirectCheckMarker(on bool) error {
 		if strings.HasPrefix(t, autoProfilesKey) {
 			insertAt = i + 1
 			break
+		}
+		if strings.HasPrefix(t, autoFallbackWasKey) || t == autoModeOnMarker || t == autoModeOffMarker {
+			insertAt = i + 1
+		}
+	}
+	if insertAt < 0 {
+		return fmt.Errorf("%w: %s", ErrNotFound, "#Z2R_AUTO_MODE marker")
+	}
+	c.spliceLines(insertAt, insertAt, []string{valLine})
+	return nil
+}
+
+// AutoBgProbe возвращает состояние фонового активного подбора стратегий
+// (по маркеру `#Z2R_AUTO_BG_PROBE=1|0`). При отсутствии маркера по умолчанию true.
+func (c *Config) AutoBgProbe() bool {
+	if c == nil {
+		return true
+	}
+	for _, ln := range c.lines {
+		t := strings.TrimSpace(ln)
+		if !strings.HasPrefix(t, autoBgProbeKey) {
+			continue
+		}
+		v := strings.TrimSpace(strings.TrimPrefix(t, autoBgProbeKey))
+		switch strings.ToLower(v) {
+		case "0", "false", "off", "no":
+			return false
+		default:
+			return true
+		}
+	}
+	return true
+}
+
+// SetAutoBgProbeMarker обновляет или вставляет маркер `#Z2R_AUTO_BG_PROBE=1|0`.
+func (c *Config) SetAutoBgProbeMarker(on bool) error {
+	valLine := autoBgProbeKey + "0"
+	if on {
+		valLine = autoBgProbeKey + "1"
+	}
+	for i, ln := range c.lines {
+		if strings.HasPrefix(strings.TrimSpace(ln), autoBgProbeKey) {
+			c.lines[i] = valLine
+			return nil
+		}
+	}
+	insertAt := -1
+	for i, ln := range c.lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, autoDirectKey) || strings.HasPrefix(t, autoProfilesKey) {
+			insertAt = i + 1
+			if strings.HasPrefix(t, autoDirectKey) {
+				break
+			}
+			continue
 		}
 		if strings.HasPrefix(t, autoFallbackWasKey) || t == autoModeOnMarker || t == autoModeOffMarker {
 			insertAt = i + 1

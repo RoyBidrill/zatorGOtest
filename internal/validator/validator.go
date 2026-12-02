@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AloofLibra/zator/internal/fsutil"
@@ -149,6 +150,14 @@ type Options struct {
 	Prober              Prober
 	Logf                func(format string, args ...any)
 	Now                 func() time.Time
+	BgProbeEnabled      *bool
+	BgProbeStepDelay    time.Duration
+	BgProber            BgProberFunc
+	BgProbeResolve      func(ctx context.Context, addr string) ([]string, error)
+	AutoLockedPath      string
+	AutoBlockedPath     string
+	IsManuallyLocked    func(askey, hostkey string) bool
+	OnBgProbeLocked     func(askey, hostkey string, strategy int) error
 }
 
 func (o Options) withDefaults() Options {
@@ -390,21 +399,51 @@ type inflightCall struct {
 // Worker читает очередь /tmp/z2r-strategy-validation/request.<id>, выполняет
 // параллельные проверки с дедупликацией и атомарно записывает result.<id>.
 type Worker struct {
-	opts          Options
-	mu            sync.Mutex
-	timeouts      map[string]timeoutEntry
-	inflight      map[string]*inflightCall
-	history       []HistoryEntry
-	historyLoaded bool
+	opts            Options
+	mu              sync.Mutex
+	timeouts        map[string]timeoutEntry
+	inflight        map[string]*inflightCall
+	history         []HistoryEntry
+	historyLoaded   bool
+	bgProbeEnabled  atomic.Bool
+	bgStepDelay     time.Duration
+	defaultBgProber BgProberFunc
+	bgWake          chan struct{}
+	bgMu            sync.Mutex
+	bgQueue         []BgProbeTask
+	bgQueuedSet     map[string]struct{}
+	bgActive        *bgProbeActiveState
+	bgNegCooldown   map[string]time.Time
 }
 
 // NewWorker создаёт экземпляр Worker с параметрами по умолчанию для неуказанных полей.
 func NewWorker(opts Options) *Worker {
-	return &Worker{
-		opts:     opts.withDefaults(),
-		timeouts: make(map[string]timeoutEntry),
-		inflight: make(map[string]*inflightCall),
+	o := opts.withDefaults()
+	stepDelay := o.BgProbeStepDelay
+	if stepDelay < 0 {
+		stepDelay = 0
+	} else if stepDelay == 0 {
+		stepDelay = defaultBgProbeStepDelay
 	}
+	w := &Worker{
+		opts:          o,
+		timeouts:      make(map[string]timeoutEntry),
+		inflight:      make(map[string]*inflightCall),
+		bgStepDelay:   stepDelay,
+		bgWake:        make(chan struct{}, 1),
+		bgQueuedSet:   make(map[string]struct{}),
+		bgNegCooldown: make(map[string]time.Time),
+		defaultBgProber: newDefaultBgProber(o.QueueDir, ProbeOptions{
+			Insecure: o.Insecure,
+			Logf:     o.Logf,
+		}, o.Now),
+	}
+	bgOn := true
+	if o.BgProbeEnabled != nil {
+		bgOn = *o.BgProbeEnabled
+	}
+	w.bgProbeEnabled.Store(bgOn)
+	return w
 }
 
 // EnsureQueueDir создаёт каталог очереди с правами 0777, чтобы непривилегированный
@@ -413,7 +452,11 @@ func (w *Worker) EnsureQueueDir() error {
 	if err := os.MkdirAll(w.opts.QueueDir, 0o777); err != nil {
 		return err
 	}
-	return os.Chmod(w.opts.QueueDir, 0o777)
+	if err := os.Chmod(w.opts.QueueDir, 0o777); err != nil {
+		return err
+	}
+	w.syncBgProbeDisabledFile(w.bgProbeEnabled.Load())
+	return nil
 }
 
 func pollIntervals(idle time.Duration) (time.Duration, time.Duration) {
@@ -436,6 +479,11 @@ func (w *Worker) Run(ctx context.Context) error {
 
 	sem := make(chan struct{}, w.opts.Concurrency)
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.runBgProbeLoop(ctx)
+	}()
 
 	idleInterval, activeInterval := pollIntervals(w.opts.PollInterval)
 	pollTicker := time.NewTicker(idleInterval)
@@ -481,17 +529,48 @@ func (w *Worker) scanAndDispatch(ctx context.Context, sem chan struct{}, wg *syn
 		return 0
 	}
 	var reqNames []string
+	var bgNames []string
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
-		if _, ok := parseRequestFilename(entry.Name()); ok {
-			reqNames = append(reqNames, entry.Name())
+		name := entry.Name()
+		if _, ok := parseRequestFilename(name); ok {
+			reqNames = append(reqNames, name)
+		} else if _, ok := parseBgProbeFilename(name); ok {
+			bgNames = append(bgNames, name)
 		}
 	}
 	sort.Strings(reqNames)
+	sort.Strings(bgNames)
 
 	dispatched := 0
+	for _, name := range bgNames {
+		if ctx.Err() != nil {
+			return dispatched
+		}
+		if id, ok := parseBgProbeFilename(name); ok {
+			reqPath := filepath.Join(w.opts.QueueDir, name)
+			workPath := reqPath + ".work"
+			if err := os.Rename(reqPath, workPath); err == nil {
+				raw, readErr := os.ReadFile(workPath)
+				_ = os.Remove(workPath)
+				if readErr == nil {
+					line := string(raw)
+					if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+						line = line[:idx]
+					}
+					if task, parseErr := ParseBgProbeRequest(id, line); parseErr == nil {
+						if w.EnqueueBgProbe(task) {
+							dispatched++
+						}
+					} else {
+						w.opts.Logf("bgprobe: invalid request id=%s: %v", id, parseErr)
+					}
+				}
+			}
+		}
+	}
 	for _, name := range reqNames {
 		if ctx.Err() != nil {
 			return dispatched
@@ -544,6 +623,17 @@ func parseRequestFilename(name string) (string, bool) {
 	return id, true
 }
 
+func parseBgProbeFilename(name string) (string, bool) {
+	if !strings.HasPrefix(name, bgProbeRequestPrefix) {
+		return "", false
+	}
+	id := strings.TrimPrefix(name, bgProbeRequestPrefix)
+	if !digitsRe.MatchString(id) {
+		return "", false
+	}
+	return id, true
+}
+
 func claimRequest(reqPath string) (workPath string, id string, err error) {
 	base := filepath.Base(reqPath)
 	id, ok := parseRequestFilename(base)
@@ -587,6 +677,9 @@ func (w *Worker) processWorkFile(ctx context.Context, workPath, id string) (Stat
 	if err := w.writeResult(req, status); err != nil {
 		w.opts.Logf("strategy-validator: id=%s host=%s strategy=%s write failed: %v", req.ID, req.HostKey, req.Strategy, err)
 		return "", err
+	}
+	if status == StatusOK {
+		w.CancelBgProbe(req.AsKey, req.HostKey)
 	}
 	w.recordHistory(req, status, dur, probeErr)
 	if probeErr != nil {
@@ -878,7 +971,18 @@ func (w *Worker) CleanupStale() {
 				continue
 			}
 			name := entry.Name()
-			isReqOrRes := strings.HasPrefix(name, "request.") || strings.HasPrefix(name, "result.")
+			if name == BgProbeOverrideFile {
+				w.bgMu.Lock()
+				hasActive := w.bgActive != nil
+				w.bgMu.Unlock()
+				if !hasActive {
+					if info, err := entry.Info(); err == nil && now.Sub(info.ModTime()) > bgProbeOverrideStaleTTL {
+						_ = os.Remove(filepath.Join(w.opts.QueueDir, name))
+					}
+				}
+				continue
+			}
+			isReqOrRes := strings.HasPrefix(name, "request.") || strings.HasPrefix(name, "result.") || strings.HasPrefix(name, bgProbeRequestPrefix)
 			isTo := strings.HasPrefix(name, "to.")
 			if !isReqOrRes && !isTo {
 				continue

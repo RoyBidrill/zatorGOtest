@@ -442,6 +442,11 @@ export const autorotation = {
       host,
       ...(strategy !== undefined ? { strategy: String(strategy) } : {}),
     })),
+  setBgProbe: (enabled: boolean) =>
+    api<{ ok: boolean; bg_probe_enabled: boolean; bg_probe?: import('./types').BgProbeSnapshot }>('/api/autorotation', formBody({
+      action: 'set_bg_probe',
+      enabled: enabled ? '1' : '0',
+    })),
 }
 
 export type { ProfileInfo, PortInfo }
