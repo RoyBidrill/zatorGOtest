@@ -87,8 +87,7 @@ func (s *Server) settingGet(ctx context.Context, cfg *config.Config, name string
 	case "wssize_ramp":
 		return s.wssizeGet(cfg), nil
 	case "auto_mode", "auto_mode_state":
-		st := cfg.AutoModeText()
-		return map[string]any{"state": st, "enabled": st == "включен"}, nil
+		return s.autoModePayload(cfg), nil
 	case "hostlist", "hostlist_state":
 		st := cfg.HostlistText()
 		return map[string]any{"state": st, "auto": st == "авто"}, nil
@@ -147,6 +146,19 @@ func (s *Server) settingGet(ctx context.Context, cfg *config.Config, name string
 		return s.tlsBlobGet(cfg)
 	default:
 		return nil, errf(http.StatusBadRequest, "Неизвестная настройка")
+	}
+}
+
+func (s *Server) autoModePayload(cfg *config.Config) map[string]any {
+	st := cfg.AutoModeText()
+	return map[string]any{
+		"state":           st,
+		"enabled":         st == "включен",
+		"profiles":        nonNilInts(cfg.AutoModeProfiles()),
+		"active_profiles": nonNilInts(cfg.ActiveAutoProfiles()),
+		"all_profiles":    nonNilInts(config.AllAutoProfiles),
+		"auto_save":       true,
+		"direct_check":    cfg.AutoDirectCheck(),
 	}
 }
 

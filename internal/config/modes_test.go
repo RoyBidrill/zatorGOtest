@@ -314,7 +314,7 @@ func TestDefaultConfigBlocks(t *testing.T) {
 	if got, want := c.AutoStandardIDs(), []string{"3", "1", "2", "4", "8", "3S", "9"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("AutoStandardIDs = %v, want %v", got, want)
 	}
-	if got, want := c.AutoIDs(), []string{"3", "4", "9"}; !reflect.DeepEqual(got, want) {
+	if got, want := c.AutoIDs(), []string{"1", "2", "3", "4", "9"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("AutoIDs = %v, want %v", got, want)
 	}
 	for _, name := range []string{

@@ -24,20 +24,42 @@ SLM_TESTING = SLM_TESTING or {}
 -- SLM_AUTO_LOCKED_SOURCE[askey][scope][host] = "seed"|"learned"
 SLM_AUTO_LOCKED = SLM_AUTO_LOCKED or {}
 SLM_AUTO_LOCKED_SOURCE = SLM_AUTO_LOCKED_SOURCE or {}
+SLM_AUTO_LOCKED_SEQ = SLM_AUTO_LOCKED_SEQ or {}
+SLM_AUTO_LOCKED_COUNT = SLM_AUTO_LOCKED_COUNT or {}
+SLM_MAX_AUTO_LOCKED = SLM_MAX_AUTO_LOCKED or 512
+SLM_MAX_QUALITY = SLM_MAX_QUALITY or 512
 -- Рабочий файл часто меняется, поэтому держим его в tmpfs. Копия в /opt
 -- нужна только для восстановления после перезапуска и обновляется с паузой,
 -- чтобы не изнашивать flash-накопитель роутера частыми мелкими записями.
 local SLM_AUTO_LOCKED_PATH = "/tmp/auto_locked.tsv"
 local SLM_AUTO_LOCKED_BACKUP_PATH = "/opt/zator/state/orchestra/auto_locked.tsv"
-local SLM_AUTO_LOCKED_BACKUP_INTERVAL = 1800
-local SLM_AUTO_LOCKED_LAST_BACKUP = 0
+local SLM_AUTO_LOCKED_SAVE_INTERVAL = 5
+local SLM_AUTO_LOCKED_LAST_SAVE = 0
+local SLM_AUTO_LOCKED_DIRTY = false
 local SLM_AUTO_LOCKED_LAST_MERGE = 0
 local SLM_AUTO_LOCKED_MERGE_INTERVAL = 5
+local SLM_AUTO_LOCKED_DISK_MTIME = nil
+local SLM_AUTO_LOCKED_DISK_SIZE = nil
+SLM_USER_BLOCKED = SLM_USER_BLOCKED or {}
+local SLM_AUTO_BLOCKED_PATH = "/tmp/auto_blocked.tsv"
 local SLM_AUTO_LOCKED_RELOAD_STAMP = "/tmp/z2r-auto-locked.reload"
 local SLM_AUTO_LOCKED_LAST_STAMP = ""
 local SLM_AUTO_LOCKED_DISABLED_PATH = "/opt/zator/state/orchestra/auto_locked.disabled"
 local SLM_AUTO_LOCKED_DISABLED = false
 local SLM_AUTO_LOCKED_DISABLED_CHECKED = 0
+
+local function slm_record_disk_stat(path)
+    if type(stat) == "function" then
+        local st = stat(path)
+        if st then
+            SLM_AUTO_LOCKED_DISK_MTIME = st.mtime
+            SLM_AUTO_LOCKED_DISK_SIZE = st.size
+            return
+        end
+    end
+    SLM_AUTO_LOCKED_DISK_MTIME = nil
+    SLM_AUTO_LOCKED_DISK_SIZE = nil
+end
 
 local function slm_is_auto_locked_disabled()
     local now = os.time()
@@ -169,15 +191,61 @@ end
 -- Two-level structure: BLOCKED_STRATEGIES[askey][hostname] = {strat1, strat2, ...}
 -- For backward compatibility, also supports flat: BLOCKED_STRATEGIES[hostname] = {strat1, ...}
 
+local function slm_bucket_has_blocked(bucket, key, strategy, require_number_array)
+    if type(bucket) ~= "table" then return false end
+    local d = key
+    while d and d ~= "" do
+        local strategies = bucket[d]
+        if type(strategies) == "table" then
+            local valid = not require_number_array or (#strategies > 0 and type(strategies[1]) == "number")
+            if valid then
+                if strategies[strategy] == true then
+                    return true
+                end
+                for i = 1, #strategies do
+                    if strategies[i] == strategy then
+                        return true
+                    end
+                end
+            end
+        end
+        d = d:match("^[^%.]+%.(.+)$")
+    end
+    return false
+end
+
 --- Check if strategy is blocked for hostname
 --- ВАЖНО: нормализует hostname через slm_normalize_hostkey()
 --- @param askey string Ключ autostate (tls, http, quic, etc.) - optional, defaults to "default"
 --- @param hostname string The hostname to check
 --- @param strategy number The strategy number to check
 --- @return boolean True if strategy is blocked for this hostname
+local function slm_scope_key(scope)
+    if scope == nil or scope == "" then return "default" end
+    return tostring(scope)
+end
+
+local function slm_match_user_blocked(utbl, key, strat)
+    if not utbl or not key or strat == nil then return false end
+    local cur = key
+    while cur and cur ~= "" do
+        local s = utbl[cur]
+        if s and s[strat] then
+            return true
+        end
+        local dot = string.find(cur, ".", 1, true)
+        if not dot then break end
+        cur = string.sub(cur, dot + 1)
+    end
+    return false
+end
+
 function slm_is_blocked(askey, hostname, strategy, scope)
-    if not BLOCKED_STRATEGIES then return false end
-    if not hostname or not strategy then return false end
+    if not hostname or strategy == nil then return false end
+
+    local has_user = SLM_USER_BLOCKED and next(SLM_USER_BLOCKED) ~= nil
+    local has_static = BLOCKED_STRATEGIES and next(BLOCKED_STRATEGIES) ~= nil
+    if not has_user and not has_static then return false end
 
     -- Нормализуем askey
     askey = askey or "default"
@@ -185,56 +253,35 @@ function slm_is_blocked(askey, hostname, strategy, scope)
     local key = slm_normalize_hostkey(hostname)
     if not key then return false end
 
+    if has_user then
+        local strat_num = tonumber(strategy)
+        if strat_num ~= nil then
+            local sk = slm_scope_key(scope)
+            local u_askey = SLM_USER_BLOCKED[tostring(askey)] or SLM_USER_BLOCKED[askey] or SLM_USER_BLOCKED["default"]
+            if u_askey then
+                if slm_match_user_blocked(u_askey[sk], key, strat_num) then
+                    return true
+                end
+                if sk ~= "default" and slm_match_user_blocked(u_askey["default"], key, strat_num) then
+                    return true
+                end
+            end
+        end
+    end
+
+    if not has_static then return false end
+
     -- Check two-level structure first: BLOCKED_STRATEGIES[askey][hostname]
     local as_blocked = BLOCKED_STRATEGIES[askey]
-    if scope and scope ~= "default" and as_blocked and type(as_blocked) == "table" then
+    if scope and scope ~= "default" and type(as_blocked) == "table" then
         as_blocked = as_blocked[tostring(scope)]
     end
-    if as_blocked and type(as_blocked) == "table" then
-        -- Check exact match
-        local blocked = as_blocked[key]
-        if blocked and type(blocked) == "table" then
-            for _, s in ipairs(blocked) do
-                if s == strategy then return true end
-            end
-        end
-
-        -- Check subdomain matching
-        for domain, strategies in pairs(as_blocked) do
-            if type(strategies) == "table" then
-                if key == domain or key:sub(-#domain - 1) == "." .. domain then
-                    for _, s in ipairs(strategies) do
-                        if s == strategy then return true end
-                    end
-                end
-            end
-        end
+    if slm_bucket_has_blocked(as_blocked, key, strategy, false) then
+        return true
     end
 
-    -- Backward compatibility: check flat structure BLOCKED_STRATEGIES[hostname]
-    local blocked = BLOCKED_STRATEGIES[key]
-    if blocked and type(blocked) == "table" then
-        -- Check if it's an array of numbers (old format) vs nested table (new format)
-        if #blocked > 0 and type(blocked[1]) == "number" then
-            for _, s in ipairs(blocked) do
-                if s == strategy then return true end
-            end
-        end
-    end
-
-    -- Backward compatibility: subdomain matching for flat structure
-    for domain, strategies in pairs(BLOCKED_STRATEGIES) do
-        -- Skip askey tables (they are tables of tables)
-        if type(strategies) == "table" and #strategies > 0 and type(strategies[1]) == "number" then
-            if key == domain or key:sub(-#domain - 1) == "." .. domain then
-                for _, s in ipairs(strategies) do
-                    if s == strategy then return true end
-                end
-            end
-        end
-    end
-
-    return false
+    -- Backward compatibility: flat structure BLOCKED_STRATEGIES[hostname] = {strat1, ...}
+    return slm_bucket_has_blocked(BLOCKED_STRATEGIES, key, strategy, true)
 end
 
 -- ==================== SKIP PASS (стратегия 1 запрещена) ====================
@@ -485,27 +532,78 @@ end
 -- scoped callers use SLM_QUALITY[askey][scope][hostkey].
 -- askey: "tls", "http", "quic", "discord", "wireguard", "mtproto", "dns", "stun", or "default"
 SLM_QUALITY = SLM_QUALITY or {}
+SLM_QUALITY_COUNT = SLM_QUALITY_COUNT or {}
+local SLM_SEQ = 0
+
+local function slm_next_seq()
+    SLM_SEQ = SLM_SEQ + 1
+    return SLM_SEQ
+end
+
+local function slm_get_quality_bucket(askey, scope)
+    local bucket = SLM_QUALITY[askey]
+    if not bucket then return nil end
+    scope = slm_scope_key(scope)
+    if scope ~= "default" then return bucket[scope] end
+    return bucket
+end
+
+local function slm_evict_quality_if_needed(askey, scope, bucket)
+    local limit = tonumber(SLM_MAX_QUALITY) or 512
+    if limit <= 0 or not bucket then return end
+    local counts = SLM_QUALITY_COUNT[askey]
+    local cnt = counts and counts[scope] or 0
+    while cnt > limit do
+        local victim, victim_seq
+        for h, rec in pairs(bucket) do
+            if type(rec) == "table" and rec.strategy_tests ~= nil
+                and rec.locked_strategy == nil and not rec.is_user_lock then
+                local s = rec._seq or 0
+                if not victim or s < victim_seq then
+                    victim, victim_seq = h, s
+                end
+            end
+        end
+        if not victim then break end
+        bucket[victim] = nil
+        cnt = cnt - 1
+    end
+    if counts then counts[scope] = cnt end
+end
+
+local function slm_remove_quality_entry(askey, scope, hostkey)
+    local bucket = slm_get_quality_bucket(askey, scope)
+    if not bucket then return end
+    local rec = bucket[hostkey]
+    if rec and type(rec) == "table" and not rec.is_user_lock then
+        bucket[hostkey] = nil
+        local counts = SLM_QUALITY_COUNT[askey]
+        if counts and (counts[scope] or 0) > 0 then
+            counts[scope] = counts[scope] - 1
+        end
+    end
+end
 
 -- Приватная функция: получить/создать запись качества для хоста
 -- @param askey string Ключ autostate (tls, http, quic, etc.) - optional, defaults to "default"
 -- @param hostkey string Нормализованный ключ хоста
 -- @return table Quality record
-local function slm_scope_key(scope)
-    if scope == nil or scope == "" then return "default" end
-    return tostring(scope)
-end
-
 local function slm_get_quality_record(askey, hostkey, scope)
     askey = askey or "default"
     scope = slm_scope_key(scope)
 
     if not SLM_QUALITY[askey] then
         SLM_QUALITY[askey] = {}
+        SLM_QUALITY_COUNT[askey] = {}
     end
 
     local bucket = SLM_QUALITY[askey]
     if scope ~= "default" then
-        bucket[scope] = bucket[scope] or {}
+        if not bucket[scope] then
+            bucket[scope] = {}
+            SLM_QUALITY_COUNT[askey] = SLM_QUALITY_COUNT[askey] or {}
+            SLM_QUALITY_COUNT[askey][scope] = 0
+        end
         bucket = bucket[scope]
     end
     if not bucket[hostkey] then
@@ -515,18 +613,16 @@ local function slm_get_quality_record(askey, hostkey, scope)
             total_tests = 0,
             locked_strategy = nil,
             lock_reason = nil,
-            is_user_lock = false      -- true if user manually locked this strategy
+            is_user_lock = false,     -- true if user manually locked this strategy
+            _seq = slm_next_seq(),
         }
+        SLM_QUALITY_COUNT[askey] = SLM_QUALITY_COUNT[askey] or {}
+        SLM_QUALITY_COUNT[askey][scope] = (SLM_QUALITY_COUNT[askey][scope] or 0) + 1
+        slm_evict_quality_if_needed(askey, scope, bucket)
+    else
+        bucket[hostkey]._seq = slm_next_seq()
     end
     return bucket[hostkey]
-end
-
-local function slm_get_quality_bucket(askey, scope)
-    local bucket = SLM_QUALITY[askey]
-    if not bucket then return nil end
-    scope = slm_scope_key(scope)
-    if scope ~= "default" then return bucket[scope] end
-    return bucket
 end
 
 -- Parse one auto_locked TSV line → askey, scope, host, strat, source|nil
@@ -553,24 +649,97 @@ local function slm_parse_auto_locked_line(line)
     return askey, scope, host, n, source
 end
 
+local function slm_ensure_auto_locked_scope(askey, scope)
+    if not SLM_AUTO_LOCKED[askey] then
+        SLM_AUTO_LOCKED[askey] = {}
+        SLM_AUTO_LOCKED_SOURCE[askey] = {}
+        SLM_AUTO_LOCKED_SEQ[askey] = {}
+        SLM_AUTO_LOCKED_COUNT[askey] = {}
+    end
+    if not SLM_AUTO_LOCKED[askey][scope] then
+        SLM_AUTO_LOCKED[askey][scope] = {}
+    end
+    SLM_AUTO_LOCKED_SOURCE[askey] = SLM_AUTO_LOCKED_SOURCE[askey] or {}
+    SLM_AUTO_LOCKED_SOURCE[askey][scope] = SLM_AUTO_LOCKED_SOURCE[askey][scope] or {}
+    SLM_AUTO_LOCKED_SEQ[askey] = SLM_AUTO_LOCKED_SEQ[askey] or {}
+    SLM_AUTO_LOCKED_SEQ[askey][scope] = SLM_AUTO_LOCKED_SEQ[askey][scope] or {}
+    SLM_AUTO_LOCKED_COUNT[askey] = SLM_AUTO_LOCKED_COUNT[askey] or {}
+    if SLM_AUTO_LOCKED_COUNT[askey][scope] == nil then
+        local c = 0
+        for _ in pairs(SLM_AUTO_LOCKED[askey][scope]) do c = c + 1 end
+        SLM_AUTO_LOCKED_COUNT[askey][scope] = c
+    end
+end
+
+local function slm_evict_auto_locked_if_needed(askey, scope, protect_host)
+    local limit = tonumber(SLM_MAX_AUTO_LOCKED) or 512
+    if limit <= 0 then return end
+    local counts = SLM_AUTO_LOCKED_COUNT[askey]
+    local cnt = counts and counts[scope] or 0
+    if cnt <= limit then return end
+
+    local hosts = SLM_AUTO_LOCKED[askey] and SLM_AUTO_LOCKED[askey][scope]
+    if not hosts then return end
+    local srcs = SLM_AUTO_LOCKED_SOURCE[askey] and SLM_AUTO_LOCKED_SOURCE[askey][scope]
+    local seqs = SLM_AUTO_LOCKED_SEQ[askey] and SLM_AUTO_LOCKED_SEQ[askey][scope]
+    local qbucket = slm_get_quality_bucket(askey, scope)
+
+    while cnt > limit do
+        local v0, v0_seq
+        local vseed, vseed_seq
+        local vany, vany_seq
+        for h, st in pairs(hosts) do
+            if h ~= protect_host then
+                local qrec = qbucket and qbucket[h]
+                if not (qrec and qrec.is_user_lock) then
+                    local s = (seqs and seqs[h]) or 0
+                    local src = srcs and srcs[h]
+                    if st == 0 then
+                        if not v0 or s < v0_seq then
+                            v0, v0_seq = h, s
+                        end
+                    elseif src == "seed" then
+                        if not vseed or s < vseed_seq then
+                            vseed, vseed_seq = h, s
+                        end
+                    else
+                        if not vany or s < vany_seq then
+                            vany, vany_seq = h, s
+                        end
+                    end
+                end
+            end
+        end
+        local victim = v0 or vseed or vany
+        if not victim then break end
+        hosts[victim] = nil
+        if srcs then srcs[victim] = nil end
+        if seqs then seqs[victim] = nil end
+        cnt = cnt - 1
+        slm_remove_quality_entry(askey, scope, victim)
+    end
+    counts[scope] = cnt
+end
+
 -- Ingest disk row into memory. Disk learned wins over seed; never drop unknown keys.
 local function slm_ingest_auto_locked(askey, scope, host, strat, source, preload)
     if not askey or not host or not strat then return end
     scope = slm_scope_key(scope)
     local key = slm_normalize_hostkey(host)
     if not key then return end
-    SLM_AUTO_LOCKED[askey] = SLM_AUTO_LOCKED[askey] or {}
-    SLM_AUTO_LOCKED[askey][scope] = SLM_AUTO_LOCKED[askey][scope] or {}
-    SLM_AUTO_LOCKED_SOURCE[askey] = SLM_AUTO_LOCKED_SOURCE[askey] or {}
-    SLM_AUTO_LOCKED_SOURCE[askey][scope] = SLM_AUTO_LOCKED_SOURCE[askey][scope] or {}
+    slm_ensure_auto_locked_scope(askey, scope)
     local cur = SLM_AUTO_LOCKED[askey][scope][key]
     local cur_src = SLM_AUTO_LOCKED_SOURCE[askey][scope][key]
     if cur == nil then
         SLM_AUTO_LOCKED[askey][scope][key] = strat
         SLM_AUTO_LOCKED_SOURCE[askey][scope][key] = source or "learned"
+        SLM_AUTO_LOCKED_SEQ[askey][scope][key] = slm_next_seq()
+        SLM_AUTO_LOCKED_COUNT[askey][scope] = (SLM_AUTO_LOCKED_COUNT[askey][scope] or 0) + 1
+        slm_evict_auto_locked_if_needed(askey, scope, key)
         if preload then slm_preload_locked(askey, key, strat, false, scope) end
         return
     end
+    SLM_AUTO_LOCKED_SEQ[askey][scope][key] = slm_next_seq()
     -- Disk learned overrides in-memory seed; same strat refreshes source.
     if source == "learned" and cur_src == "seed" then
         SLM_AUTO_LOCKED[askey][scope][key] = strat
@@ -601,6 +770,40 @@ end
 
 -- Полностью синхронизировать auto_locked с диском (при удалении/сбросе локов),
 -- очищая удалённые non-user автолоки и в памяти SLM_QUALITY без рестарта nfqws2.
+local function slm_parse_auto_blocked_line(line)
+    if not line or line == "" or string.sub(line, 1, 1) == "#" then
+        return nil
+    end
+    local askey, scope, host, strat = line:match("^([^\t]+)\t([^\t]*)\t([^\t]+)\t(%d+)%s*$")
+    if not askey then return nil end
+    host = slm_normalize_hostkey(host)
+    strat = tonumber(strat)
+    if not host or not strat or strat < 0 then return nil end
+    return askey, slm_scope_key(scope), host, strat
+end
+
+local function slm_replace_auto_blocked_from_file(path)
+    local fresh = {}
+    local f = io.open(path, "r")
+    if f then
+        for line in f:lines() do
+            local askey, sk, host, strat = slm_parse_auto_blocked_line(line)
+            if askey then
+                fresh[askey] = fresh[askey] or {}
+                fresh[askey][sk] = fresh[askey][sk] or {}
+                fresh[askey][sk][host] = fresh[askey][sk][host] or {}
+                fresh[askey][sk][host][strat] = true
+            end
+        end
+        f:close()
+    end
+    SLM_USER_BLOCKED = fresh
+end
+
+function slm_load_auto_blocked()
+    slm_replace_auto_blocked_from_file(SLM_AUTO_BLOCKED_PATH)
+end
+
 local function slm_replace_auto_locked_from_file(path)
     local f = io.open(path, "r")
     if not f then return false end
@@ -608,6 +811,8 @@ local function slm_replace_auto_locked_from_file(path)
     local old_auto = SLM_AUTO_LOCKED
     SLM_AUTO_LOCKED = { _loaded = true }
     SLM_AUTO_LOCKED_SOURCE = {}
+    SLM_AUTO_LOCKED_SEQ = {}
+    SLM_AUTO_LOCKED_COUNT = {}
     slm_merge_auto_locked_file(path, true)
     for askey, scopes in pairs(old_auto) do
         if type(scopes) == "table" and askey ~= "_loaded" then
@@ -623,6 +828,9 @@ local function slm_replace_auto_locked_from_file(path)
                             if qrec and not qrec.is_user_lock then
                                 qrec.locked_strategy = nil
                                 qrec.lock_reason = nil
+                                qrec.strategy_successes = {}
+                                qrec.strategy_tests = {}
+                                qrec.total_tests = 0
                             end
                         end
                     end
@@ -637,6 +845,7 @@ end
 function slm_merge_auto_locked_from_disk(force)
     local now = os.time()
     if not force and SLM_AUTO_LOCKED_LAST_MERGE > 0
+        and now >= SLM_AUTO_LOCKED_LAST_MERGE
         and now - SLM_AUTO_LOCKED_LAST_MERGE < SLM_AUTO_LOCKED_MERGE_INTERVAL then
         return
     end
@@ -644,9 +853,18 @@ function slm_merge_auto_locked_from_disk(force)
     local stamp = stamp_f and stamp_f:read("*l") or ""
     if stamp_f then stamp_f:close() end
     local stamp_changed = stamp ~= "" and stamp ~= SLM_AUTO_LOCKED_LAST_STAMP
-    if not force and stamp ~= "" and not stamp_changed
-        and SLM_AUTO_LOCKED_LAST_MERGE > 0 then
-        return
+    if not force and not stamp_changed then
+        if type(stat) == "function" then
+            local st = stat(SLM_AUTO_LOCKED_PATH)
+            if (not st and SLM_AUTO_LOCKED_DISK_MTIME == nil)
+                or (st and st.mtime == SLM_AUTO_LOCKED_DISK_MTIME and st.size == SLM_AUTO_LOCKED_DISK_SIZE) then
+                SLM_AUTO_LOCKED_LAST_MERGE = now
+                return
+            end
+        elseif SLM_AUTO_LOCKED_LAST_MERGE > 0 then
+            SLM_AUTO_LOCKED_LAST_MERGE = now
+            return
+        end
     end
     if stamp ~= "" then
         SLM_AUTO_LOCKED_LAST_STAMP = stamp
@@ -654,9 +872,11 @@ function slm_merge_auto_locked_from_disk(force)
     SLM_AUTO_LOCKED_LAST_MERGE = now
     if stamp_changed and string.sub(stamp, 1, 8) == "replace:" then
         slm_replace_auto_locked_from_file(SLM_AUTO_LOCKED_PATH)
+        slm_replace_auto_blocked_from_file(SLM_AUTO_BLOCKED_PATH)
     else
         slm_merge_auto_locked_file(SLM_AUTO_LOCKED_PATH, true)
     end
+    slm_record_disk_stat(SLM_AUTO_LOCKED_PATH)
 end
 
 -- Serializes the whole SLM_AUTO_LOCKED table to `path`. Returns true on
@@ -696,55 +916,79 @@ end
 -- Atomically replaces `path`, so readers never see a partially written TSV.
 local function slm_write_auto_locked_atomic(path)
     local tmp_path = path .. ".tmp"
-    if slm_write_auto_locked_to(tmp_path) and os.rename(tmp_path, path) then
+    if slm_write_auto_locked_to(tmp_path) then
+        if os.rename(tmp_path, path) then
+            return true
+        end
+        os.remove(tmp_path)
+    else
+        os.remove(tmp_path)
+    end
+    -- Fallback when target exists in sticky /tmp with another owner but is writable.
+    return slm_write_auto_locked_to(path)
+end
+
+-- The active state is written to /tmp (tmpfs) with leading+trailing debounce so
+-- rapid bursts of auto-locks coalesce into a single write. Persistent flash
+-- backups (/opt/...) are owned by the background Go daemon; Lua touches flash
+-- here only as an emergency fallback if /tmp is unavailable.
+function slm_flush_auto_locked(force)
+    if not SLM_AUTO_LOCKED_DIRTY then
+        return false
+    end
+    local now = os.time()
+    if not force and SLM_AUTO_LOCKED_LAST_SAVE > 0
+        and now >= SLM_AUTO_LOCKED_LAST_SAVE
+        and (now - SLM_AUTO_LOCKED_LAST_SAVE) < SLM_AUTO_LOCKED_SAVE_INTERVAL then
+        return false
+    end
+
+    slm_merge_auto_locked_from_disk(false)
+    local active_saved = slm_write_auto_locked_atomic(SLM_AUTO_LOCKED_PATH)
+    if active_saved then
+        SLM_AUTO_LOCKED_DIRTY = false
+        SLM_AUTO_LOCKED_LAST_SAVE = now
+        slm_record_disk_stat(SLM_AUTO_LOCKED_PATH)
         return true
     end
-    os.remove(tmp_path)
+
+    if DLOG then
+        DLOG("slm_quality: failed to write active auto locks to " .. SLM_AUTO_LOCKED_PATH)
+    end
+    if slm_write_auto_locked_atomic(SLM_AUTO_LOCKED_BACKUP_PATH) then
+        SLM_AUTO_LOCKED_DIRTY = false
+        SLM_AUTO_LOCKED_LAST_SAVE = now
+        return true
+    elseif DLOG then
+        DLOG("slm_quality: failed to back up auto locks to " .. SLM_AUTO_LOCKED_BACKUP_PATH)
+    end
     return false
 end
 
--- The active state is updated on every change in /tmp. The persistent copy is
--- refreshed at most once per interval (the first change after startup is
--- backed up immediately). If /tmp is unexpectedly unavailable, save directly
--- to the persistent copy so the new state is not lost completely.
 local function slm_save_auto_locked()
-    -- Merge disk first so Go-seed rows are not wiped by a full rewrite.
-    slm_merge_auto_locked_from_disk(true)
-    local active_saved = slm_write_auto_locked_atomic(SLM_AUTO_LOCKED_PATH)
-    if not active_saved and DLOG then
-        DLOG("slm_quality: failed to write active auto locks to " .. SLM_AUTO_LOCKED_PATH)
-    end
-
-    local now = os.time()
-    local backup_due = SLM_AUTO_LOCKED_LAST_BACKUP == 0 or
-        now < SLM_AUTO_LOCKED_LAST_BACKUP or
-        now - SLM_AUTO_LOCKED_LAST_BACKUP >= SLM_AUTO_LOCKED_BACKUP_INTERVAL
-
-    if not active_saved or backup_due then
-        if slm_write_auto_locked_atomic(SLM_AUTO_LOCKED_BACKUP_PATH) then
-            SLM_AUTO_LOCKED_LAST_BACKUP = now
-        elseif DLOG then
-            DLOG("slm_quality: failed to back up auto locks to " .. SLM_AUTO_LOCKED_BACKUP_PATH)
-        end
-    end
+    SLM_AUTO_LOCKED_DIRTY = true
+    slm_flush_auto_locked(false)
 end
 
 local function slm_set_auto_locked(askey, hostkey, strategy_id, scope, source)
     if not askey or not hostkey or not strategy_id then return end
     scope = slm_scope_key(scope)
     source = source or "learned"
-    if not SLM_AUTO_LOCKED[askey] then
-        SLM_AUTO_LOCKED[askey] = {}
-    end
-    SLM_AUTO_LOCKED[askey][scope] = SLM_AUTO_LOCKED[askey][scope] or {}
-    SLM_AUTO_LOCKED_SOURCE[askey] = SLM_AUTO_LOCKED_SOURCE[askey] or {}
-    SLM_AUTO_LOCKED_SOURCE[askey][scope] = SLM_AUTO_LOCKED_SOURCE[askey][scope] or {}
-    if SLM_AUTO_LOCKED[askey][scope][hostkey] == strategy_id
+    slm_ensure_auto_locked_scope(askey, scope)
+    local is_new = (SLM_AUTO_LOCKED[askey][scope][hostkey] == nil)
+    if not is_new
+        and SLM_AUTO_LOCKED[askey][scope][hostkey] == strategy_id
         and SLM_AUTO_LOCKED_SOURCE[askey][scope][hostkey] == source then
+        SLM_AUTO_LOCKED_SEQ[askey][scope][hostkey] = slm_next_seq()
         return
     end
     SLM_AUTO_LOCKED[askey][scope][hostkey] = strategy_id
     SLM_AUTO_LOCKED_SOURCE[askey][scope][hostkey] = source
+    SLM_AUTO_LOCKED_SEQ[askey][scope][hostkey] = slm_next_seq()
+    if is_new then
+        SLM_AUTO_LOCKED_COUNT[askey][scope] = (SLM_AUTO_LOCKED_COUNT[askey][scope] or 0) + 1
+        slm_evict_auto_locked_if_needed(askey, scope, hostkey)
+    end
     slm_save_auto_locked()
 end
 
@@ -752,10 +996,17 @@ local function slm_clear_auto_locked(askey, hostkey, scope)
     if not askey or not hostkey then return end
     local sk = slm_scope_key(scope)
     local hosts = SLM_AUTO_LOCKED[askey] and SLM_AUTO_LOCKED[askey][sk]
-    if hosts and hosts[hostkey] then
+    if hosts and hosts[hostkey] ~= nil then
         hosts[hostkey] = nil
         if SLM_AUTO_LOCKED_SOURCE[askey] and SLM_AUTO_LOCKED_SOURCE[askey][sk] then
             SLM_AUTO_LOCKED_SOURCE[askey][sk][hostkey] = nil
+        end
+        if SLM_AUTO_LOCKED_SEQ[askey] and SLM_AUTO_LOCKED_SEQ[askey][sk] then
+            SLM_AUTO_LOCKED_SEQ[askey][sk][hostkey] = nil
+        end
+        local counts = SLM_AUTO_LOCKED_COUNT[askey]
+        if counts and (counts[sk] or 0) > 0 then
+            counts[sk] = counts[sk] - 1
         end
         slm_save_auto_locked()
     end
@@ -1012,6 +1263,11 @@ function slm_get_locked(askey, hostkey, scope)
     -- Нормализуем askey
     askey = askey or "default"
 
+    -- Сбросить отложенные автолоки в /tmp, если окно debounce истекло.
+    if SLM_AUTO_LOCKED_DIRTY then
+        slm_flush_auto_locked(false)
+    end
+
     -- Подтянуть Go-seed с диска (не чаще MERGE_INTERVAL / по stamp).
     if type(slm_merge_auto_locked_from_disk) == "function" then
         slm_merge_auto_locked_from_disk(false)
@@ -1021,15 +1277,17 @@ function slm_get_locked(askey, hostkey, scope)
     local key = slm_normalize_hostkey(hostkey)
     if not key then return nil end
 
+    local sk = slm_scope_key(scope)
     local as_table = slm_get_quality_bucket(askey, scope)
-    if not as_table then return nil end
-
-    local qrec = as_table[key]
+    local qrec = as_table and as_table[key] or nil
     if qrec and qrec.locked_strategy then
+        qrec._seq = slm_next_seq()
+        if SLM_AUTO_LOCKED_SEQ[askey] and SLM_AUTO_LOCKED_SEQ[askey][sk] and SLM_AUTO_LOCKED_SEQ[askey][sk][key] ~= nil then
+            SLM_AUTO_LOCKED_SEQ[askey][sk][key] = qrec._seq
+        end
         return qrec.locked_strategy
     end
     -- Fallback: auto_locked table (в т.ч. только что смёрженный seed)
-    local sk = slm_scope_key(scope)
     local auto = SLM_AUTO_LOCKED[askey] and SLM_AUTO_LOCKED[askey][sk] and SLM_AUTO_LOCKED[askey][sk][key]
     if auto then
         if not qrec then
@@ -1040,6 +1298,9 @@ function slm_get_locked(askey, hostkey, scope)
             qrec.lock_reason = (SLM_AUTO_LOCKED_SOURCE[askey]
                 and SLM_AUTO_LOCKED_SOURCE[askey][sk]
                 and SLM_AUTO_LOCKED_SOURCE[askey][sk][key]) or "auto"
+        end
+        if SLM_AUTO_LOCKED_SEQ[askey] and SLM_AUTO_LOCKED_SEQ[askey][sk] then
+            SLM_AUTO_LOCKED_SEQ[askey][sk][key] = slm_next_seq()
         end
         return auto
     end
@@ -1270,6 +1531,7 @@ local function slm_load_auto_locked()
     if restored_from_backup and not slm_write_auto_locked_atomic(SLM_AUTO_LOCKED_PATH) and DLOG then
         DLOG("slm_quality: failed to restore active auto locks to " .. SLM_AUTO_LOCKED_PATH)
     end
+    slm_record_disk_stat(SLM_AUTO_LOCKED_PATH)
 end
 
 --- Предзагрузка заблокированных стратегий для хоста
@@ -1410,5 +1672,6 @@ function slm_preload_history(askey, hostname, strategy, successes, failures, sco
     return true
 end
 
--- Load auto-learned locks from disk on startup.
+-- Load auto-learned locks and user-excluded strategies from disk on startup.
 slm_load_auto_locked()
+slm_load_auto_blocked()

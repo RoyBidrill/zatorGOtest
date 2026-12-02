@@ -57,6 +57,7 @@ if [[ -d "$SNIFFER_DIR" ]]; then cp -a "$SNIFFER_DIR/." "$APP/tools/bin/"; fi
 mkdir -p "$CFG/lua" "$CFG/lists" "$CFG/data" "$CFG/files/fake" \
   "$CFG/extra_strats/cache/orchestra" "$CFG/config" "$CFG/blockcheck2"
 cp -a "$ROOT/assets/lua/." "$CFG/lua/"
+rm -f "$CFG/lua/"*_test.lua
 cp -a "$ROOT/assets/lists/." "$CFG/lists/"
 cp -a "$ROOT/assets/data/." "$CFG/data/"
 cp -a "$ROOT/assets/files/fake/." "$CFG/files/fake/"

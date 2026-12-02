@@ -168,8 +168,21 @@ func TestSetLockAutoRotationConflict(t *testing.T) {
 	wantError(t, resp, out, http.StatusConflict, want)
 	resp, out = e.post("/cgi-bin/clear-lock.cgi", "profile", "3")
 	wantError(t, resp, out, http.StatusConflict, want)
+	// P1 и P2 не входят в профили по умолчанию (3,4,9) — их можно фиксировать вручную.
+	resp, out = e.post("/cgi-bin/set-lock.cgi", "profile", "1", "strategy", "1")
+	wantOK(t, resp, out)
+	resp, out = e.post("/cgi-bin/set-lock.cgi", "profile", "2", "strategy", "1")
+	wantOK(t, resp, out)
 	// Восстановленный QUIC-профиль можно зафиксировать.
 	resp, out = e.post("/cgi-bin/set-lock.cgi", "profile", "5", "strategy", "1")
+	wantOK(t, resp, out)
+
+	// После включения P1 в авторотацию P1 блокируется, а снятый P4 становится доступным.
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "auto_mode_profiles", "profiles", "1,3")
+	wantOK(t, resp, out)
+	resp, out = e.post("/cgi-bin/set-lock.cgi", "profile", "1", "strategy", "1")
+	wantError(t, resp, out, http.StatusConflict, "Профиль 1 управляется авторотацией TCP/HTTP. Сначала выключите авторотацию.")
+	resp, out = e.post("/cgi-bin/set-lock.cgi", "profile", "4", "strategy", "1")
 	wantOK(t, resp, out)
 }
 

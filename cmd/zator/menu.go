@@ -310,7 +310,7 @@ func menuServices(r *bufio.Reader, out, errw io.Writer) int {
 	case "0":
 		return menuBack
 	case "1", "2", "3":
-		fmt.Fprintf(out, "Службы: 1 zapret2, 2 %s, 3 %s\n", service.UnitValidator, service.UnitWebUI)
+		fmt.Fprintf(out, "Службы: 1 zapret2, 2 %s\n", service.UnitWebUI)
 		fmt.Fprintln(out, " 0. Назад")
 		unitChoice, e := menuRead(r, out, "Номер службы: ")
 		if e != nil {
@@ -319,7 +319,7 @@ func menuServices(r *bufio.Reader, out, errw io.Writer) int {
 		if unitChoice == "0" {
 			return 0
 		}
-		units := map[string]string{"1": "zapret2", "2": string(service.UnitValidator), "3": string(service.UnitWebUI)}
+		units := map[string]string{"1": "zapret2", "2": string(service.UnitWebUI)}
 		unit, ok := units[unitChoice]
 		if !ok {
 			fmt.Fprintln(errw, "Некорректная служба.")

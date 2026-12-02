@@ -122,6 +122,7 @@ make test
 | **Свои стратегии** | `#/custom-strats` | конструктор, импорт blockcheck2/nfqws2, перенумерация и ремап локов |
 | **Блобы и SNI** | `#/blobs-sni` | карта профилей, TLS/QUIC блобы, SNI-пул (rr/rand), свои бинарные блобы |
 | **Домены** | `#/domains` | hostlist / custom_rkn / исключения |
+| **Автоподбор** | `#/autorotation` | живой перебор стратегий, локи по доменам, фоновые HTTPS-проверки, проверка `#0` |
 | **Настройки** | `#/settings/…` | обновления, провайдер, бэкапы, WG, WSSIZE, порты, scopes, диагностика |
 
 ### Логика стратегий
@@ -136,6 +137,7 @@ make test
 2. **Блобы и SNI** — загрузка бинарных фейков (до 256 КиБ), глобальный и по-профильный выбор TLS/QUIC блобов (`z2r_prof_*` с сохранением в `blob_files.tsv`), режим `classic/clone`, SNI-пины и ротация наборов `sni_zator.txt`/`sni_user.txt`.
 
 Подробный HTTP API: [`docs/API.md`](docs/API.md) (`/api/*`; `/cgi-bin/*.cgi` — алиас).
+Автоподбор стратегий и проверка `#0`: [`docs/AUTOROTATION.md`](docs/AUTOROTATION.md).
 
 ---
 
@@ -217,7 +219,7 @@ assets/              # исходники ресурсов для app/config а�
 webui-src/           # Vue 3 + Vite
 assets/webui/        # собранная статика (в zator-app.tar.gz)
 vendor/              # опционально: локальные архивы zapret2
-docs/                # API.md, PARITY.md
+docs/                # API.md, PARITY.md, AUTOROTATION.md
 ```
 
 Списки, стратегии, Lua, ASN и WebUI живут в `assets/` и поставляются двумя архивами отдельно от бинарника. На роутере загрузки, staging и rollback snapshots хранятся в `/tmp`; неизменившиеся файлы не переписываются, а изменённые пользователем списки сохраняются. Удалённые feed’ы выключены по умолчанию (`Z2R_GOOGLEVIDEO_IPS_URL`, `Z2R_RECS_URL`, …). Установка zapret2 сначала ищет архив в `vendor/` / `$ZATOR_VENDOR`.

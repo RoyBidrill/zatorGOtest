@@ -2,6 +2,7 @@ package webapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -242,6 +243,71 @@ func TestSettingsAutoModeSwitchesBlocks(t *testing.T) {
 	if e.zapretConfig() != before {
 		t.Error("выключение авторотации не вернуло исходный config")
 	}
+}
+
+func TestSettingsAutoModeProfilesAPI(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	e.svc.running = true
+
+	resp, out := e.get("/cgi-bin/settings.cgi?setting=auto_mode_state")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET auto_mode_state status=%d body=%v", resp.StatusCode, out)
+	}
+	if out["auto_save"] != true {
+		t.Errorf("auto_save = %v, want true", out["auto_save"])
+	}
+	if out["direct_check"] != true {
+		t.Errorf("direct_check = %v, want true", out["direct_check"])
+	}
+	if got := fmt.Sprint(out["profiles"]); got != "[3 4 9]" {
+		t.Errorf("default profiles = %s, want [3 4 9]", got)
+	}
+
+	// Отключение direct_check при выключенной авторотации не должно рестартить сервис.
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "auto_mode_direct", "value", "0")
+	wantOK(t, resp, out)
+	if out["direct_check"] != false || out["restarted"] != false {
+		t.Errorf("auto_mode_direct=0 got %v", out)
+	}
+	if !strings.Contains(e.zapretConfig(), "#Z2R_AUTO_DIRECT=0") {
+		t.Errorf("config missing #Z2R_AUTO_DIRECT=0")
+	}
+
+	// Обратное включение direct_check.
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "auto_mode_direct", "value", "1")
+	wantOK(t, resp, out)
+	if out["direct_check"] != true {
+		t.Errorf("auto_mode_direct=1 got %v", out)
+	}
+
+	// Сохранение профилей при выключенной авторотации не должно рестартить сервис.
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "auto_mode_profiles", "profiles", "1,3,4")
+	wantOK(t, resp, out)
+	if out["restarted"] != false {
+		t.Errorf("restarted while auto_mode off = %v, want false", out["restarted"])
+	}
+	if got := fmt.Sprint(out["profiles"]); got != "[1 3 4]" {
+		t.Errorf("saved profiles = %s, want [1 3 4]", got)
+	}
+	if len(e.svc.called()) != 0 {
+		t.Errorf("unexpected service restart: %v", e.svc.called())
+	}
+
+	// Включение авторотации применяет выбранные профили и делает рестарт.
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "auto_mode_state", "value", "1")
+	wantOK(t, resp, out)
+	if out["restarted"] != true {
+		t.Errorf("restarted on enable = %v, want true", out["restarted"])
+	}
+	if got := fmt.Sprint(out["active_profiles"]); got != "[1 3 4]" {
+		t.Errorf("active_profiles = %s, want [1 3 4]", got)
+	}
+
+	// Пустой или некорректный список отклоняется с 400.
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "auto_mode_profiles", "profiles", "99")
+	wantError(t, resp, out, http.StatusBadRequest, "Некорректный список профилей авторотации")
+	resp, out = e.post("/cgi-bin/settings.cgi", "setting", "auto_mode_profiles", "profiles", "")
+	wantError(t, resp, out, http.StatusBadRequest, "Выберите хотя бы один профиль для авторотации")
 }
 
 func TestSettingsRestartWhenRunning(t *testing.T) {

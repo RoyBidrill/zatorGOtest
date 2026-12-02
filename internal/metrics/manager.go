@@ -201,6 +201,41 @@ func (m *Manager) Settings(luaReady bool) Settings {
 	return m.settingsLocked(luaReady)
 }
 
+// ReadDPISnapshot читает только Lua-снимок (и при необходимости обновляет lease),
+// без опроса /proc и /sys. Используется страницей статуса автоподбора в полном режиме.
+func (m *Manager) ReadDPISnapshot(luaReady, touchLease, clientIPPostNAT bool) DPISnapshot {
+	now := m.now()
+	m.mu.Lock()
+	effMode := m.effectiveMode
+	tmpDir := m.paths.MetricsTmpDir()
+	liveAuto := m.liveAutoLocked
+	backupAuto := m.backupAutoLocked
+	needLease := false
+	if effMode == ModeFull && touchLease {
+		if m.lastLease.IsZero() || now.Sub(m.lastLease) >= leaseTouchMinStep {
+			needLease = true
+			m.lastLease = now
+		}
+	}
+	m.mu.Unlock()
+
+	if effMode != ModeFull {
+		return DPISnapshot{
+			LuaReady:        luaReady,
+			ClientIPPostNAT: clientIPPostNAT,
+			Counters:        map[string]uint64{},
+			Profiles:        []DPIProfileStat{},
+			Domains:         []DPIDomainEvent{},
+			AutoEvents:      []DPIAutoEvent{},
+			AutoLocked:      countAutoLockedStats(liveAuto, backupAuto),
+		}
+	}
+	if needLease {
+		_ = SyncControlFiles(tmpDir, ModeFull, true, now)
+	}
+	return ReadLuaSnapshot(tmpDir, now, luaReady, liveAuto, backupAuto, clientIPPostNAT)
+}
+
 func (m *Manager) settingsLocked(luaReady bool) Settings {
 	authReq := false
 	if m.authRequired != nil {

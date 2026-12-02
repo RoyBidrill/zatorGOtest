@@ -167,7 +167,20 @@ type DPISnapshot struct {
 	Counters        map[string]uint64  `json:"counters"`
 	Profiles        []DPIProfileStat   `json:"profiles"`
 	Domains         []DPIDomainEvent   `json:"domains"`
+	AutoEvents      []DPIAutoEvent     `json:"auto_events,omitempty"`
 	AutoLocked      AutoLockedStats    `json:"auto_locked"`
+}
+
+// DPIAutoEvent — событие автоподбора (перебор, валидация, фиксация/сброс стратегии).
+type DPIAutoEvent struct {
+	TS           int64  `json:"ts"`
+	Host         string `json:"host"`
+	Profile      int    `json:"profile"`
+	Strategy     int    `json:"strategy"`
+	NextStrategy int    `json:"next_strategy,omitempty"`
+	Event        string `json:"event"`
+	Reason       string `json:"reason,omitempty"`
+	Count        uint64 `json:"count,omitempty"`
 }
 
 // DPIProfileStat описывает активность одного профиля обхода.

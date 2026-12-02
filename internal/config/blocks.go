@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -30,7 +31,18 @@ const (
 	autoModeOnMarker   = "#Z2R_AUTO_MODE=1"
 	autoModeOffMarker  = "#Z2R_AUTO_MODE=0"
 	autoFallbackWasKey = "#Z2R_AUTO_FALLBACK_WAS="
+	autoProfilesKey    = "#Z2R_AUTO_PROFILES="
+	autoDirectKey      = "#Z2R_AUTO_DIRECT="
 )
+
+// AllAutoProfiles — TCP/HTTP-профили, поддерживающие авторотацию (в порядке nfqws2).
+var AllAutoProfiles = []int{1, 2, 3, 4, 9}
+
+// DefaultAutoProfiles — профили авторотации по умолчанию (RKN/Custom, Discord TCP, HTTP 80).
+// YouTube (P1) и Googlevideo (P2) по умолчанию используют собственные профили и локи.
+var DefaultAutoProfiles = []int{3, 4, 9}
+
+var allowedAutoProfileSet = map[int]bool{1: true, 2: true, 3: true, 4: true, 9: true}
 
 var (
 	beginMarkerRe = regexp.MustCompile(`^#Z2R_([A-Za-z0-9_]+)_BEGIN$`)
@@ -180,4 +192,220 @@ func (c *Config) SetAutoModeFlag(on bool) error {
 		}
 	}
 	return fmt.Errorf("%w: %s", ErrNotFound, "#Z2R_AUTO_MODE marker")
+}
+
+var (
+	autoBlockTCPLineRe = regexp.MustCompile(`^\s*(--skip\s+)?--filter-tcp=`)
+	autoBlockSkipRe    = regexp.MustCompile(`^\s*--skip(\s+|$)`)
+)
+
+// NormalizeAutoProfiles фильтрует список по AllAutoProfiles, удаляет дубликаты
+// и сортирует по возрастанию.
+func NormalizeAutoProfiles(ids []int) []int {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int]bool, len(ids))
+	out := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if !allowedAutoProfileSet[id] || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// FormatAutoProfiles форматирует нормализованный список профилей через запятую.
+func FormatAutoProfiles(ids []int) string {
+	norm := NormalizeAutoProfiles(ids)
+	if len(norm) == 0 {
+		return ""
+	}
+	parts := make([]string, len(norm))
+	for i, id := range norm {
+		parts[i] = strconv.Itoa(id)
+	}
+	return strings.Join(parts, ",")
+}
+
+// ParseAutoProfiles разбирает строку профилей ("3,4,9" или "1 3"), проверяя
+// каждый ID на допустимость (AllAutoProfiles). Пустая строка даёт пустой срез.
+func ParseAutoProfiles(s string) ([]int, error) {
+	fields := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == ';'
+	})
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	ids := make([]int, 0, len(fields))
+	for _, f := range fields {
+		n, err := strconv.Atoi(f)
+		if err != nil || !allowedAutoProfileSet[n] {
+			return nil, fmt.Errorf("%w: invalid auto profile %q", ErrInvalid, f)
+		}
+		ids = append(ids, n)
+	}
+	return NormalizeAutoProfiles(ids), nil
+}
+
+// AutoModeProfilesMarker читает значение маркера `#Z2R_AUTO_PROFILES=...`.
+func (c *Config) AutoModeProfilesMarker() ([]int, bool) {
+	for _, ln := range c.lines {
+		t := strings.TrimSpace(ln)
+		if !strings.HasPrefix(t, autoProfilesKey) {
+			continue
+		}
+		raw := strings.TrimPrefix(t, autoProfilesKey)
+		ids, err := ParseAutoProfiles(raw)
+		if err != nil {
+			// Игнорируем невалидные токены, оставляя допустимые.
+			var kept []int
+			for _, f := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' }) {
+				if n, nErr := strconv.Atoi(f); nErr == nil && allowedAutoProfileSet[n] {
+					kept = append(kept, n)
+				}
+			}
+			return NormalizeAutoProfiles(kept), true
+		}
+		return ids, true
+	}
+	return nil, false
+}
+
+// SetAutoModeProfilesMarker обновляет или вставляет маркер `#Z2R_AUTO_PROFILES=...`.
+func (c *Config) SetAutoModeProfilesMarker(ids []int) error {
+	norm := NormalizeAutoProfiles(ids)
+	if len(norm) == 0 {
+		return fmt.Errorf("%w: empty auto profiles", ErrInvalid)
+	}
+	valLine := autoProfilesKey + FormatAutoProfiles(norm)
+	for i, ln := range c.lines {
+		if strings.HasPrefix(strings.TrimSpace(ln), autoProfilesKey) {
+			c.lines[i] = valLine
+			return nil
+		}
+	}
+	insertAt := -1
+	for i, ln := range c.lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, autoFallbackWasKey) {
+			insertAt = i + 1
+			break
+		}
+		if t == autoModeOnMarker || t == autoModeOffMarker {
+			insertAt = i + 1
+		}
+	}
+	if insertAt < 0 {
+		return fmt.Errorf("%w: %s", ErrNotFound, "#Z2R_AUTO_MODE marker")
+	}
+	c.spliceLines(insertAt, insertAt, []string{valLine})
+	return nil
+}
+
+// ActiveAutoProfiles возвращает список ID профилей (из AllAutoProfiles), которые
+// прямо сейчас активны в авторотации (включён #Z2R_AUTO_MODE=1 и блок AUTO_<id> без --skip).
+func (c *Config) ActiveAutoProfiles() []int {
+	on, ok := c.AutoModeFlag()
+	if !ok || !on {
+		return nil
+	}
+	var out []int
+	for _, id := range AllAutoProfiles {
+		blk, ok := c.AutoBlock(strconv.Itoa(id))
+		if !ok {
+			continue
+		}
+		for _, ln := range blk.Lines {
+			if strings.HasPrefix(strings.TrimSpace(ln), "#") {
+				continue
+			}
+			if autoBlockTCPLineRe.MatchString(ln) && !autoBlockSkipRe.MatchString(ln) {
+				out = append(out, id)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// IsAutoProfileActive сообщает, перехвачен ли профиль id авторотацией сейчас.
+func (c *Config) IsAutoProfileActive(id int) bool {
+	for _, activeID := range c.ActiveAutoProfiles() {
+		if activeID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// AutoModeProfiles возвращает выбранные профили авторотации: из маркера
+// #Z2R_AUTO_PROFILES, из активных блоков AUTO_<id> (для legacy-конфигов),
+// либо DefaultAutoProfiles.
+func (c *Config) AutoModeProfiles() []int {
+	if ids, ok := c.AutoModeProfilesMarker(); ok && len(ids) > 0 {
+		return ids
+	}
+	if active := c.ActiveAutoProfiles(); len(active) > 0 {
+		return active
+	}
+	return append([]int(nil), DefaultAutoProfiles...)
+}
+
+// AutoDirectCheck сообщает, включена ли проверка прямого доступа (#0) перед
+// перебором стратегий для общих профилей (по умолчанию true).
+func (c *Config) AutoDirectCheck() bool {
+	for _, ln := range c.lines {
+		t := strings.TrimSpace(ln)
+		if !strings.HasPrefix(t, autoDirectKey) {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(t, autoDirectKey))
+		return val != "0"
+	}
+	for _, id := range []string{"3", "9"} {
+		blk, ok := c.AutoBlock(id)
+		if !ok {
+			continue
+		}
+		for _, ln := range blk.Lines {
+			if strings.Contains(ln, ":direct_first=0") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// SetAutoDirectCheckMarker обновляет или вставляет маркер `#Z2R_AUTO_DIRECT=1|0`.
+func (c *Config) SetAutoDirectCheckMarker(on bool) error {
+	valLine := autoDirectKey + "0"
+	if on {
+		valLine = autoDirectKey + "1"
+	}
+	for i, ln := range c.lines {
+		if strings.HasPrefix(strings.TrimSpace(ln), autoDirectKey) {
+			c.lines[i] = valLine
+			return nil
+		}
+	}
+	insertAt := -1
+	for i, ln := range c.lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, autoProfilesKey) {
+			insertAt = i + 1
+			break
+		}
+		if strings.HasPrefix(t, autoFallbackWasKey) || t == autoModeOnMarker || t == autoModeOffMarker {
+			insertAt = i + 1
+		}
+	}
+	if insertAt < 0 {
+		return fmt.Errorf("%w: %s", ErrNotFound, "#Z2R_AUTO_MODE marker")
+	}
+	c.spliceLines(insertAt, insertAt, []string{valLine})
+	return nil
 }

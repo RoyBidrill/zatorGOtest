@@ -527,8 +527,7 @@ func (m *manager) templateData(u Unit) TemplateData {
 		}
 	case UnitValidator:
 		d.Description = "zator strategy-validator (circular_quality watchdog)"
-		script := slash(filepath.Join(m.cfg.Paths.LuaDir, "strategy-validator.sh"))
-		d.Command = []string{script, "--daemon"}
+		d.Command = []string{slash(m.cfg.ZatorBin), "validator", "--daemon"}
 		d.Start = 91
 		d.FWHook = ""
 	case UnitWebUI:

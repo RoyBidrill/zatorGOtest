@@ -1034,6 +1034,16 @@ func (m *Manager) smartApply(oldPath, livePath string) ([]string, error) {
 			applied = append(applied, "AUTO_MODE")
 		}
 	}
+	// Выбранные профили авторотации (#Z2R_AUTO_PROFILES).
+	if oldProfs, ok := old.AutoModeProfilesMarker(); ok && len(oldProfs) > 0 {
+		liveProfs, liveOk := live.AutoModeProfilesMarker()
+		if !liveOk || config.FormatAutoProfiles(oldProfs) != config.FormatAutoProfiles(liveProfs) {
+			if err := live.SetAutoModeProfilesMarker(oldProfs); err != nil {
+				return nil, err
+			}
+			applied = append(applied, "AUTO_PROFILES")
+		}
+	}
 	if len(applied) > 0 {
 		if err := live.Save(); err != nil {
 			return nil, err

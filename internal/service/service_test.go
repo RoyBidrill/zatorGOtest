@@ -221,8 +221,7 @@ func TestRenderSystemd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vscript := filepath.ToSlash(filepath.Join(e.p.LuaDir, "strategy-validator.sh"))
-	if !strings.Contains(val, "ExecStart="+vscript+" --daemon") || strings.Contains(val, "ExecStartPre") {
+	if !strings.Contains(val, "ExecStart="+zbin+" validator --daemon") || strings.Contains(val, "ExecStartPre") {
 		t.Errorf("unit validator:\n%s", val)
 	}
 	if !strings.Contains(val, "strategy-validator") {
@@ -876,8 +875,13 @@ func TestMatchers(t *testing.T) {
 		MatchWebUI("", []string{"/bin/other", "webui"}) {
 		t.Error("MatchWebUI")
 	}
-	if !MatchValidator("strategy-validator.sh", nil) ||
+	if !MatchValidator("", []string{"/opt/zator/bin/zator", "validator", "--daemon"}) ||
+		!MatchValidator("", []string{"C:\\zator.exe", "validator", "--daemon"}) ||
+		!MatchValidator("zator-strategy-validator", nil) ||
+		!MatchValidator("strategy-validator.sh", nil) ||
 		!MatchValidator("sh", []string{"/bin/sh", "/opt/zator/lua/strategy-validator.sh", "--daemon"}) ||
+		MatchValidator("", []string{"/opt/zator/bin/zator", "webui"}) ||
+		MatchValidator("", []string{"/opt/zator/bin/zator"}) ||
 		MatchValidator("nfqws2", []string{"/opt/zapret2/nfq2/nfqws2", "--comment=strategy-validator.lua"}) ||
 		MatchValidator("bash", []string{"bash", "-c", "echo"}) {
 		t.Error("MatchValidator")

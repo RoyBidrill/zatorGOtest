@@ -65,6 +65,69 @@ const modes = [
 ]
 const activeModesCount = computed(() => modes.filter((m) => !!modeOn(m)).length)
 
+const autoProfileOptions = [
+  { id: 1, label: 'P1 · YouTube' },
+  { id: 2, label: 'P2 · Googlevideo' },
+  { id: 3, label: 'P3 · RKN / Custom' },
+  { id: 4, label: 'P4 · Discord TCP' },
+  { id: 9, label: 'P9 · HTTP 80' },
+]
+const defaultAutoProfiles = [3, 4, 9]
+function normalizeAutoProfiles(list: number[] | undefined): number[] {
+  const allowed = new Set(autoProfileOptions.map((o) => o.id))
+  return [...new Set((list || []).map(Number).filter((n) => allowed.has(n)))].sort((a, b) => a - b)
+}
+const savedAutoProfiles = computed(() => {
+  const p = modeSettings.auto_mode?.profiles
+  const norm = normalizeAutoProfiles(p)
+  return norm.length > 0 ? norm : defaultAutoProfiles
+})
+const selectedAutoProfiles = ref<number[]>([...defaultAutoProfiles])
+watch(savedAutoProfiles, (next) => {
+  selectedAutoProfiles.value = [...next]
+}, { immediate: true })
+const autoProfilesEmpty = computed(() => selectedAutoProfiles.value.length === 0)
+const autoProfilesDirty = computed(() =>
+  selectedAutoProfiles.value.join(',') !== savedAutoProfiles.value.join(','),
+)
+const autoDirectCheck = computed(() => modeSettings.auto_mode?.direct_check !== false)
+function toggleAutoProfile(id: number) {
+  const cur = new Set(selectedAutoProfiles.value)
+  if (cur.has(id)) cur.delete(id)
+  else cur.add(id)
+  selectedAutoProfiles.value = normalizeAutoProfiles([...cur])
+}
+async function saveAutoProfiles() {
+  if (autoProfilesEmpty.value) {
+    showToast('Выберите хотя бы один профиль авторотации', 'error')
+    return
+  }
+  try {
+    await withBusy('auto-profiles', async () => {
+      if (modeSettings.auto_mode?.enabled) announceRestart()
+      const res = await applySetting.auto_mode_profiles(selectedAutoProfiles.value)
+      showToast(`Профили авторотации: ${selectedAutoProfiles.value.map((n) => `P${n}`).join(', ')}.${restartSuffix(res)}`)
+      await refreshModeSetting('auto_mode')
+      await refreshAll()
+    })
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  }
+}
+async function toggleAutoDirectCheck(enabled: boolean) {
+  try {
+    await withBusy('auto-direct', async () => {
+      if (modeSettings.auto_mode?.enabled) announceRestart()
+      const res = await applySetting.auto_mode_direct(enabled)
+      showToast(`Проверка прямого доступа: ${enabled ? 'включена' : 'выключена'}.${restartSuffix(res)}`)
+      await refreshModeSetting('auto_mode')
+      await refreshAll()
+    })
+  } catch (e) {
+    showToast((e as Error).message, 'error')
+  }
+}
+
 const fw = ref(status.value?.fwtype || 'iptables')
 const offload = ref(status.value?.flowoffload || 'donttouch')
 watch(status, (s) => {
@@ -297,7 +360,10 @@ async function toggleMode(m: typeof modes[number], on: boolean) {
   try {
     await withBusy(`mode-${m.key}`, async () => {
       announceRestart()
-      const res = await applySetting.mode_state(m.post, on)
+      const extra = m.key === 'auto_mode' && on && !autoProfilesEmpty.value
+        ? { profiles: selectedAutoProfiles.value.join(',') }
+        : undefined
+      const res = await applySetting.mode_state(m.post, on, extra)
       showToast(`${m.title}: ${on ? 'вкл' : 'выкл'}.${restartSuffix(res)}`)
       if (m.fromFallback) await refreshFallbackSettings()
       else if (m.fromUdp) await refreshUdpGamesSettings()
@@ -1211,6 +1277,60 @@ onBeforeUnmount(() => {
               >
             </label>
           </div>
+          <div class="auto-profiles-box sub-note">
+            <div class="auto-profiles-head">
+              <div class="meta-bar-items">
+                <span class="meta-bar-title">Профили авторотации</span>
+                <span class="chip" :class="{ on: modeSettings.auto_mode?.enabled }">
+                  {{ modeSettings.auto_mode?.enabled ? 'активна' : 'выключена' }}
+                </span>
+                <span class="meta-src">найденные стратегии сохраняются в локи автоматически</span>
+              </div>
+              <span v-if="autoProfilesEmpty" class="dirty-hint">Выберите минимум 1 профиль</span>
+              <span v-else-if="autoProfilesDirty" class="dirty-hint">Не сохранено</span>
+            </div>
+            <div class="bindfix-controls">
+              <div class="wan-chips" role="group" aria-label="Профили для авторотации TCP/HTTP">
+                <button
+                  v-for="opt in autoProfileOptions"
+                  :key="opt.id"
+                  type="button"
+                  class="chip chip-toggle"
+                  :class="{ on: selectedAutoProfiles.includes(opt.id) }"
+                  :aria-pressed="selectedAutoProfiles.includes(opt.id)"
+                  :disabled="busyActive"
+                  @click="toggleAutoProfile(opt.id)"
+                >
+                  <Icon v-if="selectedAutoProfiles.includes(opt.id)" name="check" class="chip-icon" />
+                  <span>{{ opt.label }}</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                class="btn btn-compact"
+                :class="{ primary: autoProfilesDirty && !autoProfilesEmpty, 'is-busy': busyButton === 'auto-profiles' }"
+                :disabled="busyActive || !autoProfilesDirty || autoProfilesEmpty"
+                @click="saveAutoProfiles"
+              >
+                Применить профили
+              </button>
+            </div>
+            <small class="field-hint">
+              По умолчанию P3 (RKN), P4 (Discord TCP) и P9 (HTTP 80). P1 (YouTube) и P2 (Googlevideo) остаются на собственных профилях, пока не отмечены здесь.
+            </small>
+            <label class="toggle-row">
+              <div class="toggle-copy">
+                <span>Проверять прямой доступ перед подбором</span>
+                <small class="toggle-desc">Сначала проверяет сайты из общих профилей P3 и P9 напрямую (стратегия #0). Если сайт отвечает без сбоев, фиксирует прямой доступ и не тратит ресурсы на обход. YouTube (P1), Googlevideo (P2) и Discord (P4) всегда используют обход.</small>
+              </div>
+              <input
+                :checked="autoDirectCheck"
+                type="checkbox"
+                :disabled="busyActive"
+                @change="toggleAutoDirectCheck(($event.target as HTMLInputElement).checked)"
+              >
+            </label>
+          </div>
           <div v-if="udpGamesSettings?.ports" class="meta-bar sub-note">
             <div class="meta-bar-items">
               <span class="meta-bar-title">UDP Games</span>
@@ -1929,6 +2049,23 @@ onBeforeUnmount(() => {
 .bindfix-block {
   display: grid;
   gap: 0.5rem;
+}
+
+.auto-profiles-box {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.68rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.auto-profiles-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.75rem;
 }
 
 .bindfix-block.is-muted {

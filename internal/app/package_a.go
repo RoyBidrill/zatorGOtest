@@ -58,6 +58,9 @@ func (a *App) migratePackageA(cfg *config.Config) bool {
 	if ok, err := cfg.EnsureProfile2AllowNoHost(); err == nil && ok {
 		changed = true
 	}
+	if cfg.EnsureAutoDirectCheck() {
+		changed = true
+	}
 	return changed
 }
 

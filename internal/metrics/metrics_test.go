@@ -465,3 +465,55 @@ func TestManagerMultiWANAndAnomaly(t *testing.T) {
 		t.Fatalf("expected wan_no_nfq anomaly when traffic is on second WAN ppp1: %+v", snap.Anomalies)
 	}
 }
+
+func TestReadLuaSnapshotAutoEventsAndManagerReadDPI(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "metrics")
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("Z2R_METRICS_TMPDIR", tmp)
+	t.Setenv(paths.EnvAutoLockedLive, filepath.Join(t.TempDir(), "auto_locked.tsv"))
+
+	now := time.Unix(1700000100, 0)
+	snapText := strings.Join([]string{
+		"# ts=1700000095",
+		"c\tpackets\t10",
+		"a\t1700000090\tyoutube.com\t2\t5\t6\trotate\tstall\t2",
+		"a\t1700000092\tgooglevideo.com\t3\t6\t6\tlock\tvalidate_ok\t1",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(tmp, luaSnapFile), []byte(snapText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p := paths.New(filepath.Join(t.TempDir(), "zator"), filepath.Join(t.TempDir(), "zapret2"))
+	m := NewManager(Config{
+		Paths: p,
+		Mode:  ModeFull,
+		Now:   func() time.Time { return now },
+	})
+
+	dpi := m.ReadDPISnapshot(true, true, false)
+	if !dpi.Available || len(dpi.AutoEvents) != 2 {
+		t.Fatalf("expected 2 auto events in full mode, got avail=%v events=%+v", dpi.Available, dpi.AutoEvents)
+	}
+	if dpi.AutoEvents[0].Host != "youtube.com" || dpi.AutoEvents[0].Strategy != 5 || dpi.AutoEvents[0].NextStrategy != 6 ||
+		dpi.AutoEvents[0].Event != "rotate" || dpi.AutoEvents[0].Reason != "stall" || dpi.AutoEvents[0].Count != 2 {
+		t.Fatalf("unexpected first auto event: %+v", dpi.AutoEvents[0])
+	}
+	if dpi.AutoEvents[1].Event != "lock" || dpi.AutoEvents[1].Reason != "validate_ok" {
+		t.Fatalf("unexpected second auto event: %+v", dpi.AutoEvents[1])
+	}
+	if _, err := os.Stat(filepath.Join(tmp, luaLeaseFile)); err != nil {
+		t.Fatalf("expected lease file written when touchLease=true: %v", err)
+	}
+
+	mBasic := NewManager(Config{
+		Paths: p,
+		Mode:  ModeBasic,
+		Now:   func() time.Time { return now },
+	})
+	dpiBasic := mBasic.ReadDPISnapshot(true, true, false)
+	if dpiBasic.Available || len(dpiBasic.AutoEvents) != 0 {
+		t.Fatalf("expected empty gated snapshot in basic mode, got %+v", dpiBasic)
+	}
+}

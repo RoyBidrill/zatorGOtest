@@ -398,11 +398,15 @@ func (s *Server) schedulePostUpdateRestarts(restartWebUI bool) {
 			_ = s.svc.Restart(ctx, service.UnitZapret2)
 			cancel()
 		}
-		// Restart each unit with a fresh deadline. A slow zapret2 restart must
-		// not leave the shared context expired and silently skip WebUI restart.
-		if err := restartPostUpdateUnit(s.svc, service.UnitValidator, 1); err != nil && s.app != nil {
-			s.app.WriteServiceWarnings([]string{"post-update validator restart: " + err.Error()})
+		// Remove legacy standalone validator unit (now embedded in zator webui), then
+		// restart WebUI with a fresh deadline even if zapret2 restart took a while.
+		uctx, ucancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if inst, ok := s.svc.(service.Installer); ok {
+			_ = inst.Uninstall(uctx, service.UnitValidator)
+		} else {
+			_ = s.svc.Stop(uctx, service.UnitValidator)
 		}
+		ucancel()
 		if restartWebUI {
 			if err := restartPostUpdateUnit(s.svc, service.UnitWebUI, 3); err != nil && s.app != nil {
 				s.app.WriteServiceWarnings([]string{"post-update WebUI restart: " + err.Error()})

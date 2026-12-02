@@ -26,7 +26,8 @@ const (
 	UnitZapret2 Unit = "zapret2"
 	// UnitWebUI — Web UI zator.
 	UnitWebUI Unit = "zator-webui"
-	// UnitValidator — watchdog circular_quality (strategy-validator.sh --daemon).
+	// UnitValidator — устаревшая отдельная служба валидатора (теперь встроен в zator webui);
+	// константа сохранена для остановки и удаления legacy-юнита при обновлении.
 	UnitValidator Unit = "zator-strategy-validator"
 )
 
@@ -35,8 +36,8 @@ func (u Unit) Valid() bool {
 	return u == UnitZapret2 || u == UnitWebUI || u == UnitValidator
 }
 
-// Units — все управляемые службы.
-func Units() []Unit { return []Unit{UnitZapret2, UnitValidator, UnitWebUI} }
+// Units — все управляемые службы (валидатор встроен в zator webui).
+func Units() []Unit { return []Unit{UnitZapret2, UnitWebUI} }
 
 // Backend — механизм управления службами.
 type Backend string

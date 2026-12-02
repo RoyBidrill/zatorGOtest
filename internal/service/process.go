@@ -46,8 +46,22 @@ func MatchWebUI(comm string, cmdline []string) bool {
 	return false
 }
 
-// MatchValidator выбирает strategy-validator.sh --daemon.
+// MatchValidator выбирает процесс «zator validator --daemon» (или прежний strategy-validator.sh).
 func MatchValidator(comm string, cmdline []string) bool {
+	if comm == "zator-strategy-validator" {
+		return true
+	}
+	if len(cmdline) >= 2 {
+		switch exeBase(cmdline[0]) {
+		case "zator", "zator-strategy-validator":
+			for _, a := range cmdline[1:] {
+				if a == "validator" {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	if isValidatorName(comm) {
 		return true
 	}

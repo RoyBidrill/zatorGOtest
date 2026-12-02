@@ -425,3 +425,36 @@ func TestSeederRespectsEnabledToggle(t *testing.T) {
 		t.Fatalf("expected lock after re-enabling, got %+v err=%v", got, err)
 	}
 }
+
+func TestClearAutoLocksFiltered(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auto_locked.tsv")
+	for _, lock := range []AutoLock{
+		{Askey: "2", Host: "youtube.com", Strategy: 41, Scope: "default"},
+		{Askey: "3", Host: "discord.com", Strategy: 16, Scope: "default"},
+		{Askey: "3", Host: "x.com", Strategy: 17, Scope: "mark:10"},
+	} {
+		if err := UpsertAutoLock(path, lock); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Очистка только ask=3, scope=default.
+	rm, err := ClearAutoLocksFiltered(path, "3", "default")
+	if err != nil || len(rm) != 1 || rm[0].Host != "discord.com" {
+		t.Fatalf("filtered clear (3, default) = (%+v, %v)", rm, err)
+	}
+	got, err := ParseAutoLockedTSV(path)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("expected 2 entries left, got %+v err=%v", got, err)
+	}
+
+	// Очистка всех профилей и всех scopes.
+	rmAll, err := ClearAutoLocksFiltered(path, "", "")
+	if err != nil || len(rmAll) != 2 {
+		t.Fatalf("filtered clear all = (%+v, %v)", rmAll, err)
+	}
+	got, err = ParseAutoLockedTSV(path)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected empty TSV after clear all, got %+v err=%v", got, err)
+	}
+}

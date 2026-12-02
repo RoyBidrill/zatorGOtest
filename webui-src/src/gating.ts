@@ -3,11 +3,24 @@ import { status } from './stores/status'
 
 export const FALLBACK_CHECK_HINT = 'Безразборный режим: быстрая проверка неприменима (применяется ко всем доменам).'
 export const UDP_GAMES_CHECK_HINT = 'Игровой UDP: быстрая проверка неприменима (широкий диапазон портов).'
-export const AUTO_MODE_GATED_PROFILES = [1, 2, 3, 4]
+export const AUTO_MODE_GATED_PROFILES = [3, 4, 9]
+
+export function activeAutoModeProfiles(): number[] {
+  const s = status.value
+  if (s?.auto_mode !== 'включен') return []
+  const active = s.auto_mode_active_profiles
+  if (Array.isArray(active) && active.length > 0) {
+    return active.map(Number)
+  }
+  const conf = s.auto_mode_profiles
+  if (Array.isArray(conf) && conf.length > 0) {
+    return conf.map(Number)
+  }
+  return AUTO_MODE_GATED_PROFILES
+}
 
 export function isAutoModeGated(profile: ProfileInfo) {
-  return AUTO_MODE_GATED_PROFILES.includes(Number(profile.profile)) &&
-    status.value?.auto_mode === 'включен'
+  return activeAutoModeProfiles().includes(Number(profile.profile))
 }
 
 export function isProfileDisabled(profile: ProfileInfo): boolean {
@@ -28,7 +41,7 @@ export function isProfileGated(profile: ProfileInfo) {
 
 export function gatedReason(profile: ProfileInfo) {
   if (isAutoModeGated(profile)) {
-    return 'Пока включена авторотация, стратегии профилей 1–4 подбираются автоматически. Выключите авторотацию в настройках, чтобы управлять ими вручную.'
+    return 'Пока включена авторотация, стратегии выбранных профилей подбираются автоматически. Выключите авторотацию или снимите профиль в настройках.'
   }
   if (profile.is_fallback && !profile.fallback_enabled) return 'Сначала включите безразборный режим в настройках.'
   if (profile.is_udp_games && !profile.udp_games_enabled) return 'Сначала включите игровой UDP в настройках.'

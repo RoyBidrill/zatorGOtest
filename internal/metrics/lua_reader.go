@@ -15,12 +15,13 @@ import (
 )
 
 const (
-	luaSnapshotMaxBytes = 64 << 10
+	luaSnapshotMaxBytes = 96 << 10
 	luaSnapFile         = "snapshot.tsv"
 	luaSnapTmpFile      = "snapshot.tsv.tmp"
 	luaEnabledFile      = "enabled"
 	luaLeaseFile        = "lease"
 	luaMaxDomains       = 128
+	luaMaxAutoEvents    = 64
 	luaMaxHostLen       = 128
 	luaStaleAfterSec    = 30
 )
@@ -95,6 +96,7 @@ func ReadLuaSnapshot(tmpDir string, now time.Time, luaReady bool, liveAutoLocked
 		Counters:        map[string]uint64{},
 		Profiles:        []DPIProfileStat{},
 		Domains:         []DPIDomainEvent{},
+		AutoEvents:      []DPIAutoEvent{},
 		AutoLocked:      countAutoLockedStats(liveAutoLocked, backupAutoLocked),
 	}
 	if tmpDir == "" {
@@ -220,6 +222,39 @@ func ReadLuaSnapshot(tmpDir string, now time.Time, luaReady bool, liveAutoLocked
 				LockSource:  lockSource,
 				ClientIP:    clientIP,
 				ClientScope: clientScope,
+			})
+		case "a":
+			if len(fields) < 7 || len(out.AutoEvents) >= luaMaxAutoEvents {
+				continue
+			}
+			ts, err1 := strconv.ParseInt(strings.TrimSpace(fields[1]), 10, 64)
+			host := sanitizeHost(fields[2])
+			prof, err2 := strconv.Atoi(strings.TrimSpace(fields[3]))
+			strat, err3 := strconv.Atoi(strings.TrimSpace(fields[4]))
+			nextStrat, err4 := strconv.Atoi(strings.TrimSpace(fields[5]))
+			event := sanitizeToken(fields[6], 24)
+			if err1 != nil || err2 != nil || err3 != nil || err4 != nil || host == "" || event == "" {
+				continue
+			}
+			var reason string
+			if len(fields) >= 8 {
+				reason = sanitizeToken(fields[7], 32)
+			}
+			count := uint64(1)
+			if len(fields) >= 9 {
+				if v, err5 := strconv.ParseUint(strings.TrimSpace(fields[8]), 10, 64); err5 == nil && v > 0 {
+					count = v
+				}
+			}
+			out.AutoEvents = append(out.AutoEvents, DPIAutoEvent{
+				TS:           ts,
+				Host:         host,
+				Profile:      prof,
+				Strategy:     strat,
+				NextStrategy: nextStrat,
+				Event:        event,
+				Reason:       reason,
+				Count:        count,
 			})
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/AloofLibra/zator/internal/fsutil"
+	"github.com/AloofLibra/zator/internal/paths"
 )
 
 var autoLockedMu sync.Mutex
@@ -349,6 +350,33 @@ func RemoveAutoLock(path, askey, scope, host string) (bool, error) {
 	return true, writeAutoLockedTSV(path, keep)
 }
 
+// ClearAutoLocksFiltered удаляет записи auto-lock (askey == "" означает все профили,
+// scope == "" означает все scopes) и возвращает список удалённых записей.
+func ClearAutoLocksFiltered(path, askey, scope string) ([]AutoLock, error) {
+	if path == "" {
+		return nil, nil
+	}
+	autoLockedMu.Lock()
+	defer autoLockedMu.Unlock()
+	existing, err := ParseAutoLockedTSV(path)
+	if err != nil {
+		return nil, err
+	}
+	keep := make([]AutoLock, 0, len(existing))
+	var removed []AutoLock
+	for _, e := range existing {
+		if (askey == "" || e.Askey == askey) && (scope == "" || e.Scope == scope) {
+			removed = append(removed, e)
+			continue
+		}
+		keep = append(keep, e)
+	}
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	return removed, writeAutoLockedTSV(path, keep)
+}
+
 // ClearAutoLocks удаляет все записи auto-lock для askey (при пустом scope — во всех scopes).
 func ClearAutoLocks(path, askey, scope string) ([]string, error) {
 	if path == "" || askey == "" {
@@ -398,7 +426,13 @@ func writeAutoLockedTSV(path string, rows []AutoLock) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return fsutil.AtomicWriteFile(path, []byte(b.String()), 0o644)
+	if err := fsutil.AtomicWriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return err
+	}
+	if path == paths.LiveAutoLockedTSV() {
+		fsutil.EnsureWritableByUser(path, "nobody", "daemon")
+	}
+	return nil
 }
 
 // PickFQDNForHostKey выбирает любой rrN---sn-… FQDN из списка для данного sn-ключа.

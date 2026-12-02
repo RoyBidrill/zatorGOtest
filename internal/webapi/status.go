@@ -140,10 +140,12 @@ func (s *Server) statusPayload(ctx context.Context, scope string) map[string]any
 		"hostlist_mode":         cfg.HostlistText(),
 		"fwtype":                cfg.FWType(),
 		"flowoffload":           cfg.FlowOffload(),
-		"tls_blob_mode":         cfg.TLSBlobMenuValue(),
-		"wireguard":             cfg.WireGuardText(),
-		"auto_mode":             cfg.AutoModeText(),
-		"rst_guard":             cfg.RSTGuardText(),
+		"tls_blob_mode":             cfg.TLSBlobMenuValue(),
+		"wireguard":                 cfg.WireGuardText(),
+		"auto_mode":                 cfg.AutoModeText(),
+		"auto_mode_profiles":        nonNilInts(cfg.AutoModeProfiles()),
+		"auto_mode_active_profiles": nonNilInts(cfg.ActiveAutoProfiles()),
+		"rst_guard":                 cfg.RSTGuardText(),
 		"reasm":                 cfg.ReasmText(),
 		"provider":              s.providerText(),
 		"client_scope":          s.clientScopeDiag(cfg),
@@ -501,8 +503,15 @@ func (s *Server) lockPrecheck(cfg *config.Config, profile string) (int, error) {
 	return id, nil
 }
 
+func nonNilInts(xs []int) []int {
+	if len(xs) == 0 {
+		return []int{}
+	}
+	return xs
+}
+
 func autoConflict(cfg *config.Config, id int) error {
-	if id >= 1 && id <= 4 && cfg.AutoModeText() == "включен" {
+	if cfg.IsAutoProfileActive(id) {
 		return errf(http.StatusConflict, "Профиль "+strconv.Itoa(id)+" "+autoRotationMsg)
 	}
 	return nil

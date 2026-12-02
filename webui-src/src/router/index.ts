@@ -6,6 +6,7 @@ import BlobsSniView from '../views/BlobsSniView.vue'
 import SupersweepView from '../views/SupersweepView.vue'
 import BlockcheckView from '../views/BlockcheckView.vue'
 import DomainsView from '../views/DomainsView.vue'
+import AutorotationView from '../views/AutorotationView.vue'
 import SettingsView from '../views/SettingsView.vue'
 
 export const router = createRouter({
@@ -22,6 +23,7 @@ export const router = createRouter({
       path: to.hash.includes('supersweep-panel') ? '/sweep' : '/custom-strats', query: to.query,
     }) },
     { path: '/domains/:list?', name: 'domains', component: DomainsView },
+    { path: '/autorotation', name: 'autorotation', component: AutorotationView },
     { path: '/settings/:panel?', name: 'settings', component: SettingsView },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],

@@ -148,9 +148,10 @@ type Server struct {
 	zapretHTTP     *http.Client
 	zapretInstall  func(ctx context.Context, opts zapret.Options) (*zapret.Result, error)
 
-	appCfgMu sync.RWMutex // сериализует изменения zator.json (session/metrics)
-	metrics  *metrics.Manager
-	stopFW   func(context.Context) error
+	appCfgMu          sync.RWMutex // сериализует изменения zator.json (session/metrics)
+	metrics           *metrics.Manager
+	validatorQueueDir string
+	stopFW            func(context.Context) error
 }
 
 // New создаёт сервер.
@@ -242,6 +243,7 @@ var endpoints = map[string]endpoint{
 	"blobs":         (*Server).handleBlobs,
 	"blockcheck":    (*Server).handleBlockcheck,
 	"metrics":       (*Server).handleMetrics,
+	"autorotation":  (*Server).handleAutorotation,
 	"login":         (*Server).handleLogin,
 	"logout":        (*Server).handleLogout,
 }

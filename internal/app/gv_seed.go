@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -194,9 +195,9 @@ func (a *App) touchAutoLockedReloadStamp(replace bool) {
 	_ = fsutil.AtomicWriteFile(stampPath, []byte(body), 0o644)
 }
 
-// RemoveGooglevideoAutoLock удаляет POP-автолок профиля 2 из state- и live-файлов auto_locked.tsv.
-func (a *App) RemoveGooglevideoAutoLock(scope, host string) (bool, error) {
-	if a == nil {
+// RemoveAutoLock удаляет автолок профиля askey из state- и live-файлов auto_locked.tsv.
+func (a *App) RemoveAutoLock(askey, scope, host string) (bool, error) {
+	if a == nil || strings.TrimSpace(askey) == "" {
 		return false, nil
 	}
 	normHost, ok := googlevideo.ValidAutoLockHostKey(host)
@@ -206,64 +207,154 @@ func (a *App) RemoveGooglevideoAutoLock(scope, host string) (bool, error) {
 	if scope == "" {
 		scope = orchestra.ScopeDefault
 	}
-	rmState, err1 := googlevideo.RemoveAutoLock(a.Paths.AutoLockedTSV, "2", scope, normHost)
+	rmState, err1 := googlevideo.RemoveAutoLock(a.Paths.AutoLockedTSV, askey, scope, normHost)
 	if err1 != nil {
 		return false, err1
 	}
-	rmLive, err2 := googlevideo.RemoveAutoLock(paths.LiveAutoLockedTSV(), "2", scope, normHost)
+	rmLive, err2 := googlevideo.RemoveAutoLock(paths.LiveAutoLockedTSV(), askey, scope, normHost)
 	if err2 != nil {
 		return rmState, err2
 	}
 	if rmState || rmLive {
 		a.touchAutoLockedReloadStamp(true)
-		gvSeederMu.Lock()
-		s := gvSeeder
-		gvSeederMu.Unlock()
-		if s != nil {
-			s.DeferHosts(normHost)
+		if askey == "2" {
+			gvSeederMu.Lock()
+			s := gvSeeder
+			gvSeederMu.Unlock()
+			if s != nil {
+				s.DeferHosts(normHost)
+			}
 		}
 		return true, nil
 	}
 	return false, nil
 }
 
-// ClearGooglevideoAutoLocks удаляет все POP-автолоки профиля 2 (или одного scope).
-func (a *App) ClearGooglevideoAutoLocks(scope string) (int, error) {
+// ClearAutoLocks удаляет автолоки (пустой askey — по всем профилям, пустой scope — по всем scope).
+func (a *App) ClearAutoLocks(askey, scope string) (int, error) {
 	if a == nil {
 		return 0, nil
 	}
-	hostsState, err1 := googlevideo.ClearAutoLocks(a.Paths.AutoLockedTSV, "2", scope)
+	rmState, err1 := googlevideo.ClearAutoLocksFiltered(a.Paths.AutoLockedTSV, askey, scope)
 	if err1 != nil {
 		return 0, err1
 	}
-	hostsLive, err2 := googlevideo.ClearAutoLocks(paths.LiveAutoLockedTSV(), "2", scope)
+	rmLive, err2 := googlevideo.ClearAutoLocksFiltered(paths.LiveAutoLockedTSV(), askey, scope)
 	if err2 != nil {
-		return len(hostsState), err2
+		return len(rmState), err2
 	}
-	seen := map[string]struct{}{}
-	var keys []string
-	for _, h := range hostsState {
-		if _, dup := seen[h]; !dup {
-			seen[h] = struct{}{}
-			keys = append(keys, h)
+	type lockKey struct{ a, s, h string }
+	seen := map[lockKey]struct{}{}
+	gvSeen := map[string]struct{}{}
+	var gvKeys []string
+	for _, r := range append(rmState, rmLive...) {
+		seen[lockKey{r.Askey, r.Scope, r.Host}] = struct{}{}
+		if r.Askey == "2" {
+			if _, dup := gvSeen[r.Host]; !dup {
+				gvSeen[r.Host] = struct{}{}
+				gvKeys = append(gvKeys, r.Host)
+			}
 		}
 	}
-	for _, h := range hostsLive {
-		if _, dup := seen[h]; !dup {
-			seen[h] = struct{}{}
-			keys = append(keys, h)
-		}
-	}
-	if len(keys) > 0 {
+	if len(seen) > 0 {
 		a.touchAutoLockedReloadStamp(true)
-		gvSeederMu.Lock()
-		s := gvSeeder
-		gvSeederMu.Unlock()
-		if s != nil {
-			s.DeferHosts(keys...)
+		if len(gvKeys) > 0 {
+			gvSeederMu.Lock()
+			s := gvSeeder
+			gvSeederMu.Unlock()
+			if s != nil {
+				s.DeferHosts(gvKeys...)
+			}
 		}
 	}
-	return len(keys), nil
+	return len(seen), nil
+}
+
+// RemoveGooglevideoAutoLock удаляет POP-автолок профиля 2 из state- и live-файлов auto_locked.tsv.
+func (a *App) RemoveGooglevideoAutoLock(scope, host string) (bool, error) {
+	return a.RemoveAutoLock("2", scope, host)
+}
+
+// ClearGooglevideoAutoLocks удаляет все POP-автолоки профиля 2 (или одного scope).
+func (a *App) ClearGooglevideoAutoLocks(scope string) (int, error) {
+	return a.ClearAutoLocks("2", scope)
+}
+
+// BlockAndResetAutoLock исключает стратегию для домена (auto_blocked.tsv) и сбрасывает текущий автолок,
+// чтобы авторотация на лету подобрала следующую стратегию без перезапуска nfqws2.
+func (a *App) BlockAndResetAutoLock(askey, scope, host string, strategy int) (bool, error) {
+	if a == nil {
+		return false, nil
+	}
+	askey = strings.TrimSpace(askey)
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		scope = orchestra.ScopeDefault
+	}
+	normHost, hostOK := googlevideo.ValidAutoLockHostKey(host)
+	if askey == "" {
+		return false, fmt.Errorf("askey обязателен")
+	}
+	if !hostOK {
+		return false, fmt.Errorf("некорректное имя хоста: %q", host)
+	}
+	if strategy < 0 {
+		return false, fmt.Errorf("некорректный номер стратегии: %d", strategy)
+	}
+
+	block := googlevideo.AutoBlock{
+		Askey:    askey,
+		Scope:    scope,
+		Host:     normHost,
+		Strategy: strategy,
+	}
+	if a.Paths.AutoBlockedTSV != "" {
+		if err := googlevideo.AddAutoBlock(a.Paths.AutoBlockedTSV, block); err != nil {
+			return false, err
+		}
+	}
+	liveBlocked := paths.LiveAutoBlockedTSV()
+	if err := googlevideo.AddAutoBlock(liveBlocked, block); err != nil {
+		return false, err
+	}
+	fsutil.EnsureWritableByUser(liveBlocked, a.nfqwsUser(), "nobody", "daemon")
+
+	removed, err := a.RemoveAutoLock(askey, scope, normHost)
+	if err != nil {
+		return false, err
+	}
+	if !removed {
+		a.touchAutoLockedReloadStamp(true)
+	}
+	return removed, nil
+}
+
+// ClearAutoBlocks удаляет пользовательские исключения стратегий из state- и live-файлов auto_blocked.tsv.
+func (a *App) ClearAutoBlocks(askey, scope, host string, strategy int) (int, error) {
+	if a == nil {
+		return 0, nil
+	}
+	removed := 0
+	if a.Paths.AutoBlockedTSV != "" {
+		n, err := googlevideo.ClearAutoBlocksFiltered(a.Paths.AutoBlockedTSV, askey, scope, host, strategy)
+		if err != nil {
+			return 0, err
+		}
+		removed = n
+	}
+	liveBlocked := paths.LiveAutoBlockedTSV()
+	n, err := googlevideo.ClearAutoBlocksFiltered(liveBlocked, askey, scope, host, strategy)
+	if err != nil {
+		return 0, err
+	}
+	if n > removed {
+		removed = n
+	}
+	if removed > 0 {
+		fsutil.EnsureWritableByUser(liveBlocked, a.nfqwsUser(), "nobody", "daemon")
+		a.touchAutoLockedReloadStamp(true)
+	}
+	return removed, nil
 }
 
 // EnsureGooglevideoMidstream — sync hosts + ipv4 для WSSIZE mark/ipset + custom.d hook.

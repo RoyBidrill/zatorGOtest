@@ -42,6 +42,8 @@ export interface StatusPayload {
   nfqws_watchdog?: boolean
   strategy_locks_status?: string
   auto_mode?: string
+  auto_mode_profiles?: number[]
+  auto_mode_active_profiles?: number[]
   hostlist_mode?: string
   fwtype?: string
   flowoffload?: string
@@ -209,6 +211,11 @@ export interface ModeSettingData {
   enabled?: boolean
   auto?: boolean
   lua_available?: boolean
+  profiles?: number[]
+  active_profiles?: number[]
+  all_profiles?: number[]
+  auto_save?: boolean
+  direct_check?: boolean
 }
 
 export interface PortInfo {
@@ -555,7 +562,7 @@ export interface MetricsDPIDomainEvent {
   profile: number
   proto: string
   strategy: number
-  action: 'desync' | 'excluded' | 'disabled' | 'auto' | string
+  action: 'desync' | 'direct' | 'excluded' | 'disabled' | 'auto' | string
   event: 'ok' | 'rst_drop' | 'stall' | 'tls_alert' | 'h2_err' | 'block_page' | 'dpi_stub' | string
   count?: number
   lock_source?: 'domain' | 'pop' | 'profile' | 'auto' | 'default' | string
@@ -805,4 +812,69 @@ export interface BlockcheckInstallResult {
   ref: string
   offline?: boolean
   warning?: string
+}
+
+export interface AutorotationLockItem {
+  host: string
+  strategy: number
+  scope: string
+  askey: string
+  profile: number
+  source: string
+}
+
+export interface AutorotationAutoEvent {
+  ts: number
+  host: string
+  profile: number
+  strategy: number
+  next_strategy?: number
+  event: string
+  reason?: string
+  count?: number
+}
+
+export interface AutorotationProbeEntry {
+  ts: number
+  askey: string
+  profile: number
+  hostkey: string
+  host: string
+  strategy: number
+  status: 'OK' | 'FAIL' | 'ERROR' | string
+  duration_ms: number
+  error?: string
+}
+
+export interface AutorotationPayload {
+  ok: boolean
+  ready: boolean
+  auto_mode: boolean
+  active_profiles: number[]
+  auto_mode_profiles: number[]
+  auto_save?: boolean
+  auto_locks_enabled: boolean
+  gv_pop_locks_enabled?: boolean
+  direct_check?: boolean
+  metrics_mode: string
+  metrics_configured_mode: string
+  lua_ready: boolean
+  zapret2_running: boolean
+  validator_running: boolean
+  dpi_available: boolean
+  stale: boolean
+  updated_at: number
+  counters: Record<string, number>
+  locks: AutorotationLockItem[]
+  blocked?: AutorotationBlockItem[]
+  auto_events: AutorotationAutoEvent[]
+  probes: AutorotationProbeEntry[]
+}
+
+export interface AutorotationBlockItem {
+  askey: string
+  profile: number
+  scope: string
+  host: string
+  strategy: number
 }

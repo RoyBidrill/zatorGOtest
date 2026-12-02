@@ -181,6 +181,135 @@ func TestSetAutoModeNoMarker(t *testing.T) {
 	}
 }
 
+func TestSetAutoModeProfilesSelectiveAndRoundTrip(t *testing.T) {
+	c := loadDefault(t)
+	orig := c.String()
+
+	if err := c.SetAutoMode(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := FormatAutoProfiles(c.ActiveAutoProfiles()); got != "3,4,9" {
+		t.Fatalf("ActiveAutoProfiles default = %q, want 3,4,9", got)
+	}
+	for _, id := range []string{"1", "2"} {
+		b, ok := c.AutoStandardBlock(id)
+		if !ok || strings.Contains(b.Text(), "--skip --filter-tcp") {
+			t.Errorf("AUTO_STANDARD_%s должен оставаться активным по умолчанию:\n%s", id, b.Text())
+		}
+		ab, ok := c.AutoBlock(id)
+		if !ok || !strings.Contains(ab.Text(), "--skip --filter-tcp") {
+			t.Errorf("AUTO_%s должен оставаться с --skip по умолчанию:\n%s", id, ab.Text())
+		}
+	}
+	if b3s, ok := c.AutoStandardBlock("3S"); !ok || !strings.Contains(b3s.Text(), "--skip --filter-tcp") {
+		t.Errorf("AUTO_STANDARD_3S должен быть пропущен при авторотации P3:\n%s", b3s.Text())
+	}
+
+	if err := c.SetAutoModeProfiles(true, []int{1, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if got := FormatAutoProfiles(c.ActiveAutoProfiles()); got != "1,3" {
+		t.Fatalf("ActiveAutoProfiles = %q, want 1,3", got)
+	}
+	if b1, _ := c.AutoBlock("1"); strings.Contains(b1.Text(), "--skip --filter-tcp") {
+		t.Errorf("AUTO_1 не активирован:\n%s", b1.Text())
+	}
+	if b4, _ := c.AutoBlock("4"); !strings.Contains(b4.Text(), "--skip --filter-tcp") {
+		t.Errorf("AUTO_4 должен быть выключен (--skip):\n%s", b4.Text())
+	}
+	if b4Std, _ := c.AutoStandardBlock("4"); strings.Contains(b4Std.Text(), "--skip --filter-tcp") {
+		t.Errorf("AUTO_STANDARD_4 должен снова быть активен:\n%s", b4Std.Text())
+	}
+
+	if err := c.SetAutoModeProfiles(false, DefaultAutoProfiles); err != nil {
+		t.Fatal(err)
+	}
+	if c.String() != orig {
+		t.Error("возврат к умолчанию и выключение авторотации не восстановило исходный конфиг")
+	}
+}
+
+func TestSetAutoModeProfilesLegacyInjectsP1P2(t *testing.T) {
+	c := loadDefault(t)
+	raw := c.String()
+	// Удаляем маркер #Z2R_AUTO_PROFILES и блоки AUTO_1/AUTO_2 (имитация старого /opt/zapret2/config).
+	b3, ok := c.AutoBlock("3")
+	if !ok {
+		t.Fatal("AUTO_3 missing in default")
+	}
+	b1, ok := c.AutoBlock("1")
+	if !ok {
+		t.Fatal("AUTO_1 missing in default")
+	}
+	lines := c.Lines()
+	stripped := make([]string, 0, len(lines))
+	for i, ln := range lines {
+		if i >= b1.Begin && i < b3.Begin {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(ln), "#Z2R_AUTO_PROFILES=") {
+			continue
+		}
+		stripped = append(stripped, ln)
+	}
+	legacy := Parse(strings.Join(stripped, "\n") + "\n")
+	if got := FormatAutoProfiles(legacy.AutoModeProfiles()); got != "3,4,9" {
+		t.Fatalf("legacy AutoModeProfiles = %q, want 3,4,9 (raw len=%d)", got, len(raw))
+	}
+	if err := legacy.SetAutoModeProfiles(true, []int{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if got := FormatAutoProfiles(legacy.ActiveAutoProfiles()); got != "1,2,3" {
+		t.Fatalf("legacy ActiveAutoProfiles = %q, want 1,2,3", got)
+	}
+	reparsed := reparse(t, legacy)
+	for _, id := range []string{"1", "2"} {
+		ab, ok := reparsed.AutoBlock(id)
+		if !ok || strings.Contains(ab.Text(), "--skip --filter-tcp") {
+			t.Errorf("legacy AUTO_%s не добавлен или не активен:\n%s", id, ab.Text())
+		}
+	}
+}
+
+func TestSetAutoModeUpgradesLegacyParams(t *testing.T) {
+	legacyText := strings.Join([]string{
+		"#Z2R_AUTO_MODE=0",
+		"#Z2R_AUTO_PROFILES=2,3,9",
+		"#Z2R_AUTO_2_BEGIN",
+		"--skip --filter-tcp=443 --filter-l7=tls",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=2:allow_nohost=1:soft_success_in=0:soft_success_bytes=65536:fails=3:time=60:lock_successes=3:lock_tests=5:lock_rate=0.6",
+		"#Z2R_AUTO_2_END",
+		"#Z2R_AUTO_3_BEGIN",
+		"--skip --filter-tcp=443 --filter-l7=tls",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=3:fails=3:time=60:lock_successes=3:lock_tests=5:lock_rate=0.6",
+		"#Z2R_AUTO_3_END",
+		"#Z2R_AUTO_9_BEGIN",
+		"--skip --filter-tcp=80 --filter-l7=http",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=9:fails=3:time=60:lock_successes=3:lock_tests=5:lock_rate=0.6",
+		"#Z2R_AUTO_9_END",
+		"",
+	}, "\n")
+	c := Parse(legacyText)
+	if err := c.SetAutoMode(true); err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := c.AutoBlock("2")
+	if strings.Contains(b2.Text(), ":nld=2") {
+		t.Errorf("AUTO_2 не должен получать nld=2:\n%s", b2.Text())
+	}
+	if !strings.Contains(b2.Text(), ":fails=2:time=120:") || !strings.Contains(b2.Text(), ":lock_successes=2:lock_tests=2:") {
+		t.Errorf("AUTO_2 параметры не обновились:\n%s", b2.Text())
+	}
+	b3, _ := c.AutoBlock("3")
+	if !strings.Contains(b3.Text(), ":key=3:nld=2:fails=2:time=120:") || !strings.Contains(b3.Text(), ":lock_successes=2:lock_tests=2:") {
+		t.Errorf("AUTO_3 параметры не обновились:\n%s", b3.Text())
+	}
+	b9, _ := c.AutoBlock("9")
+	if !strings.Contains(b9.Text(), ":key=9:nld=2:fails=2:time=120:") || !strings.Contains(b9.Text(), ":lock_successes=2:lock_tests=3:") {
+		t.Errorf("AUTO_9 параметры не обновились:\n%s", b9.Text())
+	}
+}
+
 func TestRSTGuardIgnoresComments(t *testing.T) {
 	c := Parse("# rst_guard_locked:key=foo\nX=1\n")
 	if got := c.RSTGuardText(); got != "выключен" {
@@ -342,5 +471,152 @@ func TestSetPortToken(t *testing.T) {
 	}
 	if CSVContains(c.PortsFor("udp").Full, "53") {
 		t.Errorf("порт не убран: %q", c.PortsFor("udp").Full)
+	}
+}
+
+func TestSetAutoDirectCheck(t *testing.T) {
+	c := loadDefault(t)
+	if !c.AutoDirectCheck() {
+		t.Fatal("AutoDirectCheck должен быть включён по умолчанию")
+	}
+	for _, id := range []string{"3", "9"} {
+		blk, ok := c.AutoBlock(id)
+		if !ok || !strings.Contains(blk.Text(), ":direct_first=1") {
+			t.Errorf("AUTO_%s должен содержать :direct_first=1:\n%s", id, blk.Text())
+		}
+	}
+	for _, id := range []string{"1", "2", "4"} {
+		blk, ok := c.AutoBlock(id)
+		if ok && strings.Contains(blk.Text(), ":direct_first=") {
+			t.Errorf("AUTO_%s не должен получать :direct_first=:\n%s", id, blk.Text())
+		}
+	}
+
+	if err := c.SetAutoDirectCheck(false); err != nil {
+		t.Fatal(err)
+	}
+	if c.AutoDirectCheck() {
+		t.Error("AutoDirectCheck остался true после выключения")
+	}
+	reparsed := reparse(t, c)
+	if reparsed.AutoDirectCheck() {
+		t.Error("AutoDirectCheck не сохранился false после reparse")
+	}
+	for _, id := range []string{"3", "9"} {
+		blk, _ := reparsed.AutoBlock(id)
+		if !strings.Contains(blk.Text(), ":direct_first=0") || strings.Contains(blk.Text(), ":direct_first=1") {
+			t.Errorf("AUTO_%s должен содержать :direct_first=0:\n%s", id, blk.Text())
+		}
+	}
+
+	if err := reparsed.SetAutoDirectCheck(true); err != nil {
+		t.Fatal(err)
+	}
+	if !reparsed.AutoDirectCheck() {
+		t.Error("AutoDirectCheck не включился обратно")
+	}
+	for _, id := range []string{"3", "9"} {
+		blk, _ := reparsed.AutoBlock(id)
+		if n := strings.Count(blk.Text(), ":direct_first=1"); n != 1 {
+			t.Errorf("AUTO_%s :direct_first=1 count=%d:\n%s", id, n, blk.Text())
+		}
+	}
+
+	// Legacy-конфиг без маркера #Z2R_AUTO_DIRECT: включение авторежима добавляет :direct_first=1 в P3 и P9.
+	legacy := Parse(strings.Join([]string{
+		"#Z2R_AUTO_MODE=0",
+		"#Z2R_AUTO_PROFILES=2,3,9",
+		"#Z2R_AUTO_2_BEGIN",
+		"--skip --filter-tcp=443 --filter-l7=tls",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=2:fails=3:time=60",
+		"#Z2R_AUTO_2_END",
+		"#Z2R_AUTO_3_BEGIN",
+		"--skip --filter-tcp=443 --filter-l7=tls",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=3:fails=3:time=60",
+		"#Z2R_AUTO_3_END",
+		"#Z2R_AUTO_9_BEGIN",
+		"--skip --filter-tcp=80 --filter-l7=http",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=9:fails=3:time=60",
+		"#Z2R_AUTO_9_END",
+		"",
+	}, "\n"))
+	if !legacy.AutoDirectCheck() {
+		t.Error("legacy AutoDirectCheck по умолчанию должен быть true")
+	}
+	if err := legacy.SetAutoMode(true); err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := legacy.AutoBlock("2")
+	if strings.Contains(b2.Text(), ":direct_first=") {
+		t.Errorf("legacy AUTO_2 не должен получать :direct_first=:\n%s", b2.Text())
+	}
+	for _, id := range []string{"3", "9"} {
+		blk, _ := legacy.AutoBlock(id)
+		if !strings.Contains(blk.Text(), ":direct_first=1") {
+			t.Errorf("legacy AUTO_%s не получил :direct_first=1:\n%s", id, blk.Text())
+		}
+	}
+}
+
+func TestEnsureAutoDirectCheck(t *testing.T) {
+	legacy := Parse(strings.Join([]string{
+		"#Z2R_AUTO_MODE=1",
+		"#Z2R_AUTO_PROFILES=3,4,9",
+		"#Z2R_AUTO_2_BEGIN",
+		"--skip --filter-tcp=443 --filter-l7=tls",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=2:fails=2:time=120",
+		"#Z2R_AUTO_2_END",
+		"#Z2R_AUTO_3_BEGIN",
+		"--filter-tcp=443 --filter-l7=tls",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=3:nld=2:fails=2:time=120",
+		"#Z2R_AUTO_3_END",
+		"#Z2R_AUTO_4_BEGIN",
+		"--filter-tcp=443 --filter-l7=tls",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=4:nld=2:fails=2:time=120",
+		"#Z2R_AUTO_4_END",
+		"#Z2R_AUTO_9_BEGIN",
+		"--filter-tcp=80 --filter-l7=http",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=9:nld=2:fails=2:time=120",
+		"#Z2R_AUTO_9_END",
+		"",
+	}, "\n"))
+
+	if !legacy.EnsureAutoDirectCheck() {
+		t.Fatal("первый EnsureAutoDirectCheck должен вернуть changed=true")
+	}
+	if legacy.EnsureAutoDirectCheck() {
+		t.Fatal("повторный EnsureAutoDirectCheck должен вернуть changed=false")
+	}
+	if !strings.Contains(legacy.String(), "#Z2R_AUTO_DIRECT=1") {
+		t.Errorf("отсутствует маркер #Z2R_AUTO_DIRECT=1:\n%s", legacy.String())
+	}
+	for _, id := range []string{"3", "9"} {
+		blk, _ := legacy.AutoBlock(id)
+		if !strings.Contains(blk.Text(), ":direct_first=1") {
+			t.Errorf("AUTO_%s не получил :direct_first=1:\n%s", id, blk.Text())
+		}
+	}
+	for _, id := range []string{"2", "4"} {
+		blk, _ := legacy.AutoBlock(id)
+		if strings.Contains(blk.Text(), ":direct_first=") {
+			t.Errorf("AUTO_%s не должен получать :direct_first=:\n%s", id, blk.Text())
+		}
+	}
+
+	disabled := Parse(strings.Join([]string{
+		"#Z2R_AUTO_MODE=1",
+		"#Z2R_AUTO_DIRECT=0",
+		"#Z2R_AUTO_3_BEGIN",
+		"--filter-tcp=443 --filter-l7=tls",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=3:nld=2:fails=2:time=120",
+		"#Z2R_AUTO_3_END",
+		"",
+	}, "\n"))
+	if !disabled.EnsureAutoDirectCheck() {
+		t.Fatal("EnsureAutoDirectCheck при #Z2R_AUTO_DIRECT=0 должен прописать :direct_first=0")
+	}
+	b3, _ := disabled.AutoBlock("3")
+	if !strings.Contains(b3.Text(), ":direct_first=0") || strings.Contains(b3.Text(), ":direct_first=1") {
+		t.Errorf("AUTO_3 должен получить :direct_first=0:\n%s", b3.Text())
 	}
 }

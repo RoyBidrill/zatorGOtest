@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/AloofLibra/zator/internal/netiface"
 	"github.com/AloofLibra/zator/internal/paths"
@@ -87,6 +88,8 @@ type App struct {
 	ConfigPath    string // путь к zator.json
 	Config        Config
 	IfaceDetector *netiface.Detector
+
+	validatorRunning atomic.Bool
 }
 
 func (a *App) ifaceDetector() netiface.Detector {

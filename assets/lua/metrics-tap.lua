@@ -9,6 +9,7 @@ local Z2R_M_SNAP = Z2R_M_DIR .. "/snapshot.tsv"
 local Z2R_M_SNAP_TMP = Z2R_M_SNAP .. ".tmp"
 
 local Z2R_M_RING_MAX = 128
+local Z2R_M_AUTO_RING_MAX = 64
 local Z2R_M_CHECK_INTERVAL = 2
 local Z2R_M_FLUSH_INTERVAL = 2
 local Z2R_M_LEASE_TTL = 20
@@ -26,6 +27,9 @@ Z2R_METRICS = Z2R_METRICS or {
   ring = {},
   ring_head = 0,
   ring_count = 0,
+  auto_ring = {},
+  auto_head = 0,
+  auto_count = 0,
 }
 
 local function m_sanitize_host(s)
@@ -105,6 +109,9 @@ local function m_reset_state()
   m.ring = {}
   m.ring_head = 0
   m.ring_count = 0
+  m.auto_ring = {}
+  m.auto_head = 0
+  m.auto_count = 0
 end
 
 local function m_read_lease_fresh(now)
@@ -199,6 +206,26 @@ local function m_flush(now)
         rec.source or "", "\t",
         rec.client_ip or "", "\t",
         rec.scope or "", "\n")
+    end
+  end
+
+  local acount = m.auto_count or 0
+  if acount > Z2R_M_AUTO_RING_MAX then acount = Z2R_M_AUTO_RING_MAX end
+  local ahead = m.auto_head or 0
+  local aring = m.auto_ring or {}
+  for offset = 0, acount - 1 do
+    local idx = ((ahead - 1 - offset) % Z2R_M_AUTO_RING_MAX) + 1
+    local arec = aring[idx]
+    if arec then
+      f:write("a\t",
+        tostring(arec.ts or now), "\t",
+        arec.host, "\t",
+        tostring(arec.profile or 0), "\t",
+        tostring(arec.strategy or 0), "\t",
+        tostring(arec.next_strategy or 0), "\t",
+        arec.event or "rotate", "\t",
+        arec.reason or "", "\t",
+        tostring(arec.count or 1), "\n")
     end
   end
 
@@ -361,6 +388,63 @@ end
 
 function z2r_metrics_domain(desync, host, profile, proto, strategy, action, event, source)
   pcall(m_domain_impl, desync, host, profile, proto, strategy, action, event, source)
+end
+
+local function m_auto_impl(host, profile, strategy, event, next_strategy, reason)
+  local now = os.time() or 0
+  if not m_poll_impl(now) then return end
+
+  local clean_host = m_sanitize_host(host)
+  if not clean_host then return end
+  local evt = m_sanitize_tok(event, 24)
+  if evt == "" then return end
+
+  local pnum = tonumber(profile) or 0
+  local strat = tonumber(strategy) or 0
+  local next_strat = tonumber(next_strategy) or 0
+  local rsn = m_sanitize_tok(reason, 32)
+
+  local m = Z2R_METRICS
+  m.auto_ring = m.auto_ring or {}
+  local head = m.auto_head or 0
+  local count = m.auto_count or 0
+  local prev = count > 0 and m.auto_ring[head] or nil
+  if prev and prev.host == clean_host and prev.profile == pnum
+      and prev.strategy == strat and prev.next_strategy == next_strat
+      and prev.event == evt and prev.reason == rsn then
+    prev.count = (prev.count or 1) + 1
+    prev.ts = now
+    m.dirty = true
+    m_flush(now)
+    return
+  end
+
+  local idx = (head % Z2R_M_AUTO_RING_MAX) + 1
+  local rec = m.auto_ring[idx]
+  if not rec then
+    rec = {}
+    m.auto_ring[idx] = rec
+  end
+  rec.ts = now
+  rec.host = clean_host
+  rec.profile = pnum
+  rec.strategy = strat
+  rec.next_strategy = next_strat
+  rec.event = evt
+  rec.reason = rsn
+  rec.count = 1
+
+  m.auto_head = idx
+  if count < Z2R_M_AUTO_RING_MAX then
+    m.auto_count = count + 1
+  end
+
+  m.dirty = true
+  m_flush(now)
+end
+
+function z2r_metrics_auto(host, profile, strategy, event, next_strategy, reason)
+  pcall(m_auto_impl, host, profile, strategy, event, next_strategy, reason)
 end
 
 pcall(m_poll_impl, os.time() or 0)

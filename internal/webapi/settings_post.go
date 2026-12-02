@@ -57,8 +57,12 @@ func init() {
 		"strategy_register": (*Server).postStrategyRegister,
 		"h3_curl":           (*Server).postH3Curl,
 		"zapret_version":    (*Server).postZapretVersion,
-		"metrics":           (*Server).postMetrics,
-		"monitoring":        (*Server).postMetrics,
+		"metrics":            (*Server).postMetrics,
+		"monitoring":         (*Server).postMetrics,
+		"auto_mode_state":    (*Server).postAutoModeState,
+		"auto_mode":          (*Server).postAutoModeState,
+		"auto_mode_profiles": (*Server).postAutoModeProfiles,
+		"auto_mode_direct":   (*Server).postAutoModeDirect,
 	}
 	for _, t := range toggles {
 		t := t
@@ -150,18 +154,6 @@ var toggles = []toggle{
 		names:    []string{"udp_games_state", "udp_games"},
 		apply:    (*config.Config).SetUDPGames,
 		notFound: "Блок игрового UDP не найден в конфиге." + cliHint,
-	},
-	{
-		names: []string{"auto_mode_state", "auto_mode"},
-		apply: (*config.Config).SetAutoMode,
-		state: (*config.Config).AutoModeText,
-		guard: func(_ *Server, c *config.Config, on bool) error {
-			if on && c.FallbackText() == "включен" {
-				return errf(http.StatusConflict, "Авторотация недоступна при включённом безразборном режиме. Сначала выключите безразборный режим.")
-			}
-			return nil
-		},
-		notFound: "В конфиге не найдены маркеры авторежима." + cliHint,
 	},
 	{
 		names: []string{"hostlist_state", "hostlist"},
@@ -881,5 +873,128 @@ func (s *Server) postH3Curl(r *http.Request, p params) (map[string]any, error) {
 		"path":    st.Path,
 		"arch":    st.Arch,
 		"managed": st.Managed,
+	}, nil
+}
+
+func (s *Server) postAutoModeState(r *http.Request, p params) (map[string]any, error) {
+	on, err := parseOnOff(p)
+	if err != nil {
+		return nil, err
+	}
+	var profs []int
+	if raw := strings.TrimSpace(p.Get("profiles")); raw != "" {
+		profs, err = config.ParseAutoProfiles(raw)
+		if err != nil || len(profs) == 0 {
+			return nil, errf(http.StatusBadRequest, "Некорректный список профилей авторотации")
+		}
+	}
+	cur, installed := s.readConfig()
+	if !installed {
+		return nil, s.notInstalledErr()
+	}
+	if on && cur.FallbackText() == "включен" {
+		return nil, errf(http.StatusConflict, "Авторотация недоступна при включённом безразборном режиме. Сначала выключите безразборный режим.")
+	}
+	if err := s.editConfigs(func(c *config.Config) error {
+		return c.SetAutoModeProfiles(on, profs)
+	}); err != nil {
+		if errors.Is(err, config.ErrNotFound) {
+			return nil, errf(http.StatusInternalServerError, "В конфиге не найдены маркеры авторежима."+cliHint)
+		}
+		if errors.Is(err, config.ErrInvalid) {
+			return nil, errf(http.StatusBadRequest, err.Error())
+		}
+		return nil, err
+	}
+	c, _ := s.readConfig()
+	return map[string]any{
+		"ok":              true,
+		"restarted":       s.maybeRestart(r.Context(), p),
+		"state":           c.AutoModeText(),
+		"enabled":         c.AutoModeText() == "включен",
+		"profiles":        nonNilInts(c.AutoModeProfiles()),
+		"active_profiles": nonNilInts(c.ActiveAutoProfiles()),
+		"direct_check":    c.AutoDirectCheck(),
+	}, nil
+}
+
+func (s *Server) postAutoModeProfiles(r *http.Request, p params) (map[string]any, error) {
+	raw := strings.TrimSpace(p.Get("profiles"))
+	if raw == "" {
+		raw = strings.TrimSpace(p.Get("value"))
+	}
+	profs, err := config.ParseAutoProfiles(raw)
+	if err != nil {
+		return nil, errf(http.StatusBadRequest, "Некорректный список профилей авторотации")
+	}
+	if len(profs) == 0 {
+		return nil, errf(http.StatusBadRequest, "Выберите хотя бы один профиль для авторотации")
+	}
+	cur, installed := s.readConfig()
+	if !installed {
+		return nil, s.notInstalledErr()
+	}
+	curOn, _ := cur.AutoModeFlag()
+	if err := s.editConfigs(func(c *config.Config) error {
+		return c.SetAutoModeProfiles(curOn, profs)
+	}); err != nil {
+		if errors.Is(err, config.ErrNotFound) {
+			return nil, errf(http.StatusInternalServerError, "В конфиге не найдены маркеры авторежима."+cliHint)
+		}
+		if errors.Is(err, config.ErrInvalid) {
+			return nil, errf(http.StatusBadRequest, err.Error())
+		}
+		return nil, err
+	}
+	restarted := false
+	if curOn {
+		restarted = s.maybeRestart(r.Context(), p)
+	}
+	c, _ := s.readConfig()
+	return map[string]any{
+		"ok":              true,
+		"restarted":       restarted,
+		"state":           c.AutoModeText(),
+		"enabled":         c.AutoModeText() == "включен",
+		"profiles":        nonNilInts(c.AutoModeProfiles()),
+		"active_profiles": nonNilInts(c.ActiveAutoProfiles()),
+		"direct_check":    c.AutoDirectCheck(),
+	}, nil
+}
+
+func (s *Server) postAutoModeDirect(r *http.Request, p params) (map[string]any, error) {
+	on, err := parseOnOff(p)
+	if err != nil {
+		return nil, err
+	}
+	cur, installed := s.readConfig()
+	if !installed {
+		return nil, s.notInstalledErr()
+	}
+	curOn, _ := cur.AutoModeFlag()
+	if err := s.editConfigs(func(c *config.Config) error {
+		return c.SetAutoDirectCheck(on)
+	}); err != nil {
+		if errors.Is(err, config.ErrNotFound) {
+			return nil, errf(http.StatusInternalServerError, "В конфиге не найдены маркеры авторежима."+cliHint)
+		}
+		if errors.Is(err, config.ErrInvalid) {
+			return nil, errf(http.StatusBadRequest, err.Error())
+		}
+		return nil, err
+	}
+	restarted := false
+	if curOn {
+		restarted = s.maybeRestart(r.Context(), p)
+	}
+	c, _ := s.readConfig()
+	return map[string]any{
+		"ok":              true,
+		"restarted":       restarted,
+		"state":           c.AutoModeText(),
+		"enabled":         c.AutoModeText() == "включен",
+		"profiles":        nonNilInts(c.AutoModeProfiles()),
+		"active_profiles": nonNilInts(c.ActiveAutoProfiles()),
+		"direct_check":    c.AutoDirectCheck(),
 	}, nil
 }

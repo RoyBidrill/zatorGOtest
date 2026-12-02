@@ -3,6 +3,11 @@
 # Do not edit ad-hoc on devices — ship changes via zator assets/releases.
 # Hostname is read only from a validated TSV.
 
+ZATOR_BIN="${ZATOR_BIN:-/opt/zator/bin/zator}"
+if [ -x "$ZATOR_BIN" ]; then
+    exec "$ZATOR_BIN" validator "$@"
+fi
+
 QUEUE_DIR="${Z2R_VALIDATION_QUEUE:-/tmp/z2r-strategy-validation}"
 Z2R_CURL_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36'
 CURL_BIN="$(command -v curl 2>/dev/null)" || CURL_BIN=

@@ -19,6 +19,8 @@ const (
 	EnvZapretRoot = "ZAPRET2_ROOT"
 	// EnvAutoLockedLive переопределяет путь к /tmp/auto_locked.tsv (для тестов).
 	EnvAutoLockedLive = "Z2R_AUTO_LOCKED_LIVE"
+	// EnvAutoBlockedLive переопределяет путь к /tmp/auto_blocked.tsv (для тестов).
+	EnvAutoBlockedLive = "Z2R_AUTO_BLOCKED_LIVE"
 
 	// ConfigFileName — имя файла конфигурации zator.
 	ConfigFileName = "zator.json"
@@ -59,6 +61,8 @@ type Paths struct {
 	LockedManualTSV string
 	// AutoLockedTSV — backup per-host auto-locks (SLM / circular_quality).
 	AutoLockedTSV string
+	// AutoBlockedTSV — пользовательские исключения стратегий авторотации (per-host).
+	AutoBlockedTSV string
 }
 
 // LiveAutoLockedTSV — активный файл auto-locks в tmpfs (пишет Lua).
@@ -67,6 +71,14 @@ func LiveAutoLockedTSV() string {
 		return v
 	}
 	return "/tmp/auto_locked.tsv"
+}
+
+// LiveAutoBlockedTSV — активный файл исключённых стратегий в tmpfs (читает Lua).
+func LiveAutoBlockedTSV() string {
+	if v := strings.TrimSpace(os.Getenv(EnvAutoBlockedLive)); v != "" {
+		return v
+	}
+	return "/tmp/auto_blocked.tsv"
 }
 
 // LiveAutoLockedReloadStamp — маркер-файл обновления auto_locked.tsv для Lua.
@@ -116,6 +128,7 @@ func New(zatorRoot, zapretRoot string) Paths {
 		LockedTSV:       filepath.Join(stateDir, "orchestra", "locked.tsv"),
 		LockedManualTSV: filepath.Join(stateDir, "orchestra", "locked.manual.tsv"),
 		AutoLockedTSV:   filepath.Join(stateDir, "orchestra", "auto_locked.tsv"),
+		AutoBlockedTSV:  filepath.Join(stateDir, "orchestra", "auto_blocked.tsv"),
 	}
 }
 

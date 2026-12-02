@@ -104,6 +104,7 @@ const EVENT_LABELS: Record<string, { label: string; cls: string }> = {
 
 const ACTION_LABELS: Record<string, { label: string; cls: string }> = {
   desync: { label: 'desync', cls: 'is-ok' },
+  direct: { label: 'прямой #0', cls: 'is-info' },
   excluded: { label: 'исключён', cls: 'is-info' },
   disabled: { label: 'откл.', cls: '' },
   auto: { label: 'auto', cls: 'is-info' },

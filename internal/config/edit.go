@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -236,52 +237,223 @@ func (c *Config) SetHostlistAuto(auto bool) error {
 	return c.Set("MODE_FILTER", "hostlist")
 }
 
-// SetAutoMode включает/выключает авторотацию: меняет маркер #Z2R_AUTO_MODE и
-// переключает `--skip` у TCP-профилей «стандартных» блоков и блоков авторотации
-// (fallback-блоки остаются как есть: при включённой авторотации они выключены).
+// SetAutoMode включает/выключает авторотацию для текущего набора профилей
+// (#Z2R_AUTO_PROFILES или DefaultAutoProfiles).
 func (c *Config) SetAutoMode(on bool) error {
+	return c.SetAutoModeProfiles(on, nil)
+}
+
+// SetAutoModeProfiles включает/выключает авторотацию с заданным набором
+// профилей (если profiles != nil — сохраняет #Z2R_AUTO_PROFILES). При включении
+// для P1/P2 на старых конфигах автоматически добавляет блоки #Z2R_AUTO_1/2.
+func (c *Config) SetAutoModeProfiles(on bool, profiles []int) error {
 	if err := c.SetAutoModeFlag(on); err != nil {
 		return err
 	}
-	std, okStd := c.FindBlock(BlockAutoStandard)
-	auto, okAuto := c.FindBlock(BlockAuto)
-	if !okStd && !okAuto {
-		return nil
-	}
-	var skipRanges [][2]int
-	for _, name := range []string{BlockFallbackTLS, BlockFallbackHTTP} {
-		if b, ok := c.FindBlock(name); ok {
-			skipRanges = append(skipRanges, [2]int{b.Begin, b.End})
+	var targetList []int
+	if profiles != nil {
+		targetList = NormalizeAutoProfiles(profiles)
+		if len(targetList) == 0 {
+			return fmt.Errorf("%w: empty auto profiles", ErrInvalid)
 		}
+		if err := c.SetAutoModeProfilesMarker(targetList); err != nil {
+			return err
+		}
+	} else {
+		targetList = c.AutoModeProfiles()
 	}
-	inSkip := func(i int) bool {
-		for _, r := range skipRanges {
-			if i >= r[0] && i <= r[1] {
-				return true
+	selected := make(map[int]bool, len(targetList))
+	for _, id := range targetList {
+		selected[id] = true
+	}
+	if on {
+		c.ensureAutoProfileBlocks(selected)
+	}
+	for _, id := range AllAutoProfiles {
+		idStr := strconv.Itoa(id)
+		enableAuto := on && selected[id]
+		if blk, ok := c.AutoBlock(idStr); ok {
+			if enableAuto {
+				c.upgradeAutoBlockParams(id, blk)
+			}
+			c.toggleSkipRange(blk.Begin+1, blk.End, filterTCPAnyRe, enableAuto)
+		}
+		if id == 9 {
+			// AUTO_STANDARD_9 принадлежит FALLBACK_HTTP и управляется безразборным режимом.
+			continue
+		}
+		if blk, ok := c.AutoStandardBlock(idStr); ok {
+			c.toggleSkipRange(blk.Begin+1, blk.End, filterTCPAnyRe, !enableAuto)
+		}
+		if id == 3 {
+			if blk3S, ok := c.AutoStandardBlock("3S"); ok {
+				c.toggleSkipRange(blk3S.Begin+1, blk3S.End, filterTCPAnyRe, !enableAuto)
 			}
 		}
-		return false
-	}
-	apply := func(b Block, enable bool, avoidFallback bool) {
-		for i := b.Begin + 1; i < b.End; i++ {
-			if avoidFallback && inSkip(i) {
-				continue
-			}
-			ln := c.lines[i]
-			if strings.HasPrefix(strings.TrimSpace(ln), "#") || !filterTCPAnyRe.MatchString(ln) {
-				continue
-			}
-			c.lines[i] = setSkipPrefix(ln, !enable)
-		}
-	}
-	if okStd {
-		apply(std, !on, true)
-	}
-	if okAuto {
-		apply(auto, on, false)
 	}
 	c.reindex()
 	return nil
+}
+
+func (c *Config) ensureAutoProfileBlocks(selected map[int]bool) {
+	for _, id := range []int{1, 2} {
+		if !selected[id] {
+			continue
+		}
+		if _, ok := c.AutoBlock(strconv.Itoa(id)); ok {
+			continue
+		}
+		b3, ok3 := c.AutoBlock("3")
+		if !ok3 {
+			continue
+		}
+		validator := extractAutoDesyncOpt(b3.Lines, "validator", "/opt/zator/lua/strategy-validator.sh")
+		excludeSubstr := extractAutoDesyncOpt(b3.Lines, "exclude_substrings", "/opt/zator/lists/netrogat_substrings.txt")
+		c.spliceLines(b3.Begin, b3.Begin, legacyAutoBlockLines(id, validator, excludeSubstr))
+	}
+}
+
+func extractAutoDesyncOpt(lines []string, key, def string) string {
+	needle := ":" + key + "="
+	for _, ln := range lines {
+		idx := strings.Index(ln, needle)
+		if idx < 0 {
+			continue
+		}
+		rest := ln[idx+len(needle):]
+		if end := strings.IndexAny(rest, ": \t"); end >= 0 {
+			rest = rest[:end]
+		}
+		if rest != "" {
+			return rest
+		}
+	}
+	return def
+}
+
+func (c *Config) upgradeAutoBlockParams(id int, blk Block) {
+	idStr := strconv.Itoa(id)
+	keyNeedle := ":key=" + idStr
+	lockRepl := ":lock_successes=2:lock_tests=2:"
+	if id == 9 {
+		lockRepl = ":lock_successes=2:lock_tests=3:"
+	}
+	for i := blk.Begin + 1; i < blk.End; i++ {
+		ln := c.lines[i]
+		if !strings.Contains(ln, "circular_quality:") {
+			continue
+		}
+		ln = strings.ReplaceAll(ln, ":fails=3:time=60:", ":fails=2:time=120:")
+		ln = strings.ReplaceAll(ln, ":lock_successes=3:lock_tests=5:", lockRepl)
+		if id != 2 && !strings.Contains(ln, ":nld=") && strings.Contains(ln, keyNeedle) {
+			ln = strings.Replace(ln, keyNeedle, keyNeedle+":nld=2", 1)
+		}
+		c.lines[i] = ln
+	}
+	if id == 3 || id == 9 {
+		c.syncDirectFirstParam(id, blk, c.AutoDirectCheck())
+	}
+}
+
+func (c *Config) syncDirectFirstParam(_ int, blk Block, directOn bool) bool {
+	val := "0"
+	if directOn {
+		val = "1"
+	}
+	param := ":direct_first=" + val
+	changed := false
+	for i := blk.Begin + 1; i < blk.End; i++ {
+		ln := c.lines[i]
+		if !strings.Contains(ln, "circular_quality:") {
+			continue
+		}
+		updated := ln
+		if strings.Contains(updated, ":direct_first=") {
+			updated = strings.ReplaceAll(updated, ":direct_first=1", param)
+			updated = strings.ReplaceAll(updated, ":direct_first=0", param)
+		} else if pos := strings.Index(updated, "circular_quality:"); pos >= 0 {
+			end := pos
+			for end < len(updated) && updated[end] != ' ' && updated[end] != '\t' {
+				end++
+			}
+			updated = updated[:end] + param + updated[end:]
+		}
+		if updated != ln {
+			c.lines[i] = updated
+			changed = true
+		}
+	}
+	return changed
+}
+
+// EnsureAutoDirectCheck гарантирует наличие маркера #Z2R_AUTO_DIRECT и синхронного
+// параметра :direct_first= в блоках AUTO_3 и AUTO_9 при автомиграции старого конфига.
+func (c *Config) EnsureAutoDirectCheck() bool {
+	if c == nil {
+		return false
+	}
+	want := c.AutoDirectCheck()
+	changed := false
+	hasMarker := false
+	for _, ln := range c.lines {
+		if strings.HasPrefix(strings.TrimSpace(ln), autoDirectKey) {
+			hasMarker = true
+			break
+		}
+	}
+	if !hasMarker {
+		if err := c.SetAutoDirectCheckMarker(want); err == nil {
+			changed = true
+		}
+	}
+	for _, id := range []int{3, 9} {
+		if blk, ok := c.AutoBlock(strconv.Itoa(id)); ok {
+			if c.syncDirectFirstParam(id, blk, want) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// SetAutoDirectCheck включает/выключает проверку прямого доступа (#0) перед
+// перебором стратегий в общих профилях AUTO_3 и AUTO_9.
+func (c *Config) SetAutoDirectCheck(on bool) error {
+	if err := c.SetAutoDirectCheckMarker(on); err != nil {
+		return err
+	}
+	for _, id := range []int{3, 9} {
+		if blk, ok := c.AutoBlock(strconv.Itoa(id)); ok {
+			c.syncDirectFirstParam(id, blk, on)
+		}
+	}
+	return nil
+}
+
+func legacyAutoBlockLines(id int, validator, excludeSubstr string) []string {
+	matchLine := "--hostlist=/opt/zator/extra_strats/TCP_YT_list.txt"
+	extraOpts := ":nld=2"
+	if id == 2 {
+		matchLine = "--hostlist-domains=googlevideo.com"
+		extraOpts = ":allow_nohost=1:soft_success_in=0:soft_success_bytes=65536"
+	}
+	idStr := strconv.Itoa(id)
+	return []string{
+		"#Z2R_AUTO_" + idStr + "_BEGIN",
+		"--skip --filter-tcp=443 --filter-l7=tls",
+		matchLine,
+		"--hostlist-exclude=/opt/zator/lists/netrogat.txt",
+		"--payload=tls_client_hello,http_req,http_reply,unknown,tls_server_hello,empty",
+		"--out-range=-s34228",
+		"--in-range=-s32768 --lua-desync=circular_quality:key=" + idStr + extraOpts +
+			":fails=2:time=120:failure_detector=combined_failure_detector:success_detector=combined_success_detector:lock_successes=2:lock_tests=2:lock_rate=0.6:unlock_fails=3:validator=" +
+			validator + ":exclude_substrings=" + excludeSubstr,
+		"--import=z2r_tcp_tls_common",
+		"#Z2R_AUTO_" + idStr + "_END",
+		"",
+		"--new",
+		"",
+	}
 }
 
 // SetRSTGuard включает/выключает RST-guard: при выключении активные строки с

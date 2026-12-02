@@ -262,7 +262,9 @@ func (a *App) StartServices(ctx context.Context, opts BootstrapOptions) error {
 		soft = append(soft, "prepare zapret: "+prepErr.Error())
 	}
 
-	zapretUnits := []service.Unit{service.UnitZapret2, service.UnitValidator}
+	// Убираем устаревший отдельный юнит валидатора: теперь он работает внутри zator-webui.
+	_ = mgr.Uninstall(ctx, service.UnitValidator)
+	zapretUnits := []service.Unit{service.UnitZapret2}
 	if prepErr == nil {
 		for _, u := range zapretUnits {
 			if err := mgr.Install(ctx, u); err != nil {
@@ -352,11 +354,15 @@ func (a *App) StopAndUninstallServices() error {
 	if err != nil {
 		return err
 	}
+	a.PersistAutoLocked()
 	a.StopNfqwsWatchdog()
-	for _, u := range service.Units() {
+	for _, u := range append(service.Units(), service.UnitValidator) {
 		if err := mgr.Uninstall(ctx, u); err != nil {
 			if u == service.UnitZapret2 {
 				a.StartNfqwsWatchdog()
+			}
+			if u == service.UnitValidator {
+				continue
 			}
 			return fmt.Errorf("%s: %w", u, err)
 		}

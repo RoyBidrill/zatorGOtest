@@ -53,6 +53,7 @@ const usage = `zator — управление zapret2 через Web UI
   update      обновить ресурсы и бинарник с GitHub (-force — всегда скачать)
   uninstall   удалить runtime (-y); --purge сносит весь каталог
   auth        пароль и включение/отключение проверки доступа
+  validator   воркер проверки стратегий авторотации (--daemon | <файл>)
   webui       запустить Web UI (порт по умолчанию 17682)
   serve       синоним webui
   help        эта справка
@@ -117,6 +118,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdUninstall(rest, stdout, stderr)
 	case "auth":
 		return cmdAuth(rest, stdout, stderr)
+	case "validator":
+		return cmdValidator(rest, stdout, stderr)
 	case "webui", "serve":
 		return cmdServe(cmd, rest, stdout, stderr)
 	case "help", "-h", "--help":
@@ -212,7 +215,7 @@ func cmdRollback(args []string, stdout, stderr io.Writer) int {
 
 func cmdService(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "использование: zator service status|warnings|start|stop|restart [zapret2|zator-strategy-validator|zator-webui]")
+		fmt.Fprintln(stderr, "использование: zator service status|warnings|start|stop|restart [zapret2|zator-webui]")
 		return 2
 	}
 	a, err := app.Load()
@@ -752,10 +755,17 @@ func cmdServe(name string, args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	stopAutoLockedPersister := a.StartAutoLockedPersister(ctx, app.DefaultAutoLockedBackupInterval)
+	defer stopAutoLockedPersister()
+
 	if err := a.StartGooglevideoCollection(ctx); err != nil {
 		fmt.Fprintf(stderr, "предупреждение googlevideo-сбор: %v\n", err)
 	}
 	defer a.StopGooglevideoCollection()
+
+	a.StartEmbeddedValidator(ctx, func(format string, args ...any) {
+		fmt.Fprintf(stderr, "validator: "+format+"\n", args...)
+	})
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()

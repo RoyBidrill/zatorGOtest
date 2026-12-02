@@ -121,12 +121,17 @@ local BLOCK_PAGE_MARKERS = {
 }
 
 -- Detect default page markers in HTTP response payload
-local function check_default_page(payload)
+local function check_default_page(payload, lower_2k)
     if not payload or #payload < 50 then return false end
 
     -- Check entire payload (up to 2KB) for markers
-    local check_len = math.min(#payload, 2048)
-    local lower_payload = string.lower(string.sub(payload, 1, check_len))
+    local lower_payload = lower_2k
+    if not lower_payload then
+        local check_len = math.min(#payload, 2048)
+        lower_payload = string.lower(string.sub(payload, 1, check_len))
+    elseif #lower_payload > 2048 then
+        lower_payload = string.sub(lower_payload, 1, 2048)
+    end
 
     for _, marker in ipairs(DEFAULT_PAGE_MARKERS) do
         if string.find(lower_payload, marker, 1, true) then
@@ -138,11 +143,16 @@ local function check_default_page(payload)
 end
 
 -- Detect DPI stub markers in HTTP response
-local function check_dpi_stub(payload)
+local function check_dpi_stub(payload, lower_2k)
     if not payload or #payload < 50 then return false end
 
-    local check_len = math.min(#payload, 2048)
-    local lower_payload = string.lower(string.sub(payload, 1, check_len))
+    local lower_payload = lower_2k
+    if not lower_payload then
+        local check_len = math.min(#payload, 2048)
+        lower_payload = string.lower(string.sub(payload, 1, check_len))
+    elseif #lower_payload > 2048 then
+        lower_payload = string.sub(lower_payload, 1, 2048)
+    end
 
     for _, marker in ipairs(DPI_STUB_MARKERS) do
         if string.find(lower_payload, marker, 1, true) then
@@ -154,12 +164,15 @@ local function check_dpi_stub(payload)
 end
 
 -- Detect block page markers in first 16KB of response
-local function check_block_page(payload)
+local function check_block_page(payload, lower_16k)
     if not payload or #payload < 50 then return false end
 
     -- Check first 16KB for block page markers
-    local check_len = math.min(#payload, 16384)
-    local lower_payload = string.lower(string.sub(payload, 1, check_len))
+    local lower_payload = lower_16k
+    if not lower_payload then
+        local check_len = math.min(#payload, 16384)
+        lower_payload = string.lower(string.sub(payload, 1, check_len))
+    end
 
     for _, marker in ipairs(BLOCK_PAGE_MARKERS) do
         if string.find(lower_payload, marker, 1, true) then
@@ -170,16 +183,39 @@ local function check_block_page(payload)
     return false
 end
 
+local function looks_like_tls_record(payload)
+    if not payload or #payload < 5 then return false end
+    local b1, b2, b3 = string.byte(payload, 1, 3)
+    return b1 >= 0x14 and b1 <= 0x17 and b2 == 0x03 and b3 >= 0x00 and b3 <= 0x04
+end
+
+local function is_tls_traffic(desync, payload)
+    if desync then
+        if desync.l7proto == "tls" or desync.l7payload == "tls_client_hello" or desync.l7payload == "tls_server_hello" then
+            return true
+        end
+    end
+    return looks_like_tls_record(payload)
+end
+
+local function is_cleartext_http(desync, payload)
+    if is_tls_traffic(desync, payload) then
+        return false
+    end
+    if desync and (desync.l7proto == "http" or desync.l7payload == "http_req" or desync.l7payload == "http_reply") then
+        return true
+    end
+    if payload and #payload >= 8 then
+        local prefix = string.sub(payload, 1, 8)
+        if prefix == "HTTP/1.1" or prefix == "HTTP/1.0" then
+            return true
+        end
+    end
+    return false
+end
+
 -- Check HTTP/2 frame-level failures (GOAWAY / RST_STREAM with error)
--- We can't cheaply decode HPACK-compressed HEADERS frames in Lua to read a
--- ':status' pseudo-header, so this does NOT detect "HTTP/2 200 vs 404" the
--- way check_http_status() does for HTTP/1.x. But h2 responses never start
--- with the literal text "HTTP/1.1", so without this, an h2 (ALPN h2 over
--- TLS - the default for most modern HTTPS sites) connection got ZERO
--- benefit from the HTTP status/content checks below. Frame type + error
--- code needs no HPACK and still catches the two most common explicit h2
--- failure signals: server tearing down the connection (GOAWAY) or a
--- specific stream (RST_STREAM) with a non-zero error code.
+-- Runs ONLY for cleartext HTTP/2 (h2c), never on encrypted TLS records.
 -- HTTP/2 frame header (RFC 7540 4.1): 3 bytes length, 1 byte type,
 -- 1 byte flags, 4 bytes stream id (top bit reserved) = 9 bytes total.
 local H2_FRAME_HEADER_LEN = 9
@@ -209,17 +245,12 @@ local function check_http2_frame_failure(payload)
         local l1, l2, l3 = string.byte(payload, offset), string.byte(payload, offset + 1), string.byte(payload, offset + 2)
         local frame_len = l1 * 65536 + l2 * 256 + l3
         local frame_type = string.byte(payload, offset + 3)
+        local stream_b1 = string.byte(payload, offset + 5)
+        if not frame_type or frame_type > 0x09 or not stream_b1 or stream_b1 >= 0x80 or frame_len > 16777215 then
+            break
+        end
         local frame_payload_start = offset + H2_FRAME_HEADER_LEN
 
-        -- GOAWAY payload: 4 bytes last-stream-id, then 4 bytes error code.
-        -- Error code starts 4 bytes into the frame payload, so it needs
-        -- bytes [frame_payload_start+4 .. frame_payload_start+7] present.
-        -- frame_len >= 8 guards against a malformed/truncated GOAWAY that
-        -- declares a shorter payload than 8 bytes - without this check, a
-        -- short frame_len followed by another frame right after it would
-        -- have that next frame's header bytes misread as this GOAWAY's
-        -- error code (frame_type==0x3 check below is correctly guarded by
-        -- frame_len==4 already; this makes the GOAWAY check consistent).
         if frame_type == H2_FRAME_TYPE_GOAWAY and frame_len >= 8 and frame_payload_start + 7 <= len then
             local error_code = read_u32be(payload, frame_payload_start + 4)
             if error_code and error_code ~= 0 then
@@ -528,18 +559,26 @@ local function check_connection_stall(desync, crec)
             end
 
             local stall_out_threshold = tonumber(desync.arg.stall_out) or 3
+            local stall_min_sec = tonumber(desync.arg.stall_min_sec) or 2
             local tcp_in_count = crec.tcp_in_count or 0
             local out_with_payload = crec.tcp_out_with_payload or 0
 
+            local prev_base_in = crec.stall_base_in
             local out_since = stall_baseline_update(
                 crec, "stall_base_in", "stall_base_out", out_with_payload, tcp_in_count)
+            local now_ts = os.time()
+            if prev_base_in ~= crec.stall_base_in or not crec.stall_first_out_ts then
+                crec.stall_first_out_ts = now_ts
+            end
+            local elapsed = now_ts - (crec.stall_first_out_ts or now_ts)
 
-            if out_since >= stall_out_threshold then
+            if out_since >= stall_out_threshold and elapsed >= stall_min_sec then
                 if stall_baseline_should_refire(crec, "last_stall_out", out_with_payload, stall_out_threshold) then
+                    crec.stall_first_out_ts = now_ts
                     crec.stall_failure = true
                     if z2r_metrics_inc then z2r_metrics_inc("stall") end
                     DLOG("combined_failure_detector: CONNECTION STALL out=" .. out_with_payload ..
-                         " in=" .. tcp_in_count .. " (since_progress out=" .. out_since .. ", failure)")
+                         " in=" .. tcp_in_count .. " (since_progress out=" .. out_since .. ", elapsed=" .. elapsed .. "s, failure)")
                     return true
                 end
             end
@@ -550,6 +589,7 @@ local function check_connection_stall(desync, crec)
     if desync.dis.tcp and not desync.outgoing and desync.track then
         if desync.dis.payload and #desync.dis.payload > 0 then
             crec.tcp_in_count = (crec.tcp_in_count or 0) + 1
+            crec.stall_first_out_ts = nil
         end
     end
 
@@ -580,7 +620,7 @@ end
 -- validated connection, so normal successful connection close stays benign.
 local function check_early_client_tls_abort(desync, crec)
     if not desync.dis.tcp or not desync.outgoing or not desync.track then return false end
-    if crec.validated_success or crec.client_tls_abort_recorded then return false end
+    if crec.validated_success or crec.provisional_success or crec.client_tls_abort_recorded then return false end
     if (crec.tcp_in_count or 0) < 1 then return false end
 
     if bitand(desync.dis.tcp.th_flags or 0, TH_RST) ~= 0 then
@@ -597,13 +637,14 @@ end
 -- checks (DPI stub / block page / default page). Each sub-check is guarded
 -- by its own "checked once" crec flag so repeat calls on the same connection
 -- don't re-log or re-fire after the first verdict.
-local function check_tcp_response_content_failure(payload, crec)
+local function check_tcp_response_content_failure(desync, payload, crec)
     -- Check TLS Alert - indicates TLS handshake failure (DPI interference)
     if not crec.tls_alert_checked then
         local is_alert, alert_level, alert_desc = check_tls_alert(payload)
         if is_alert then
             crec.tls_alert_checked = true
             crec.tls_handshake_failure = true
+            crec.fail_reason = "tls_alert"
             if z2r_metrics_inc then z2r_metrics_inc("tls_alert") end
             local level_str = alert_level == 2 and "FATAL" or (alert_level == 1 and "WARNING" or "UNKNOWN")
             DLOG("combined_failure_detector: TLS ALERT " .. level_str .. " desc=" .. tostring(alert_desc) .. " (failure)")
@@ -611,34 +652,27 @@ local function check_tcp_response_content_failure(payload, crec)
         end
     end
 
+    -- Encrypted TLS records must never enter HTTP/1.x, HTTP/2 frame, or
+    -- plaintext HTML block-page checks.
+    if is_tls_traffic(desync, payload) then
+        return false
+    end
+
     -- Need at least 12 bytes for HTTP status check
     if #payload < 12 then
         return false
     end
 
-    -- Check HTTP/2 frame-level failures (GOAWAY / RST_STREAM with error code)
-    -- HTTP/2 responses never match the HTTP/1.x "HTTP/1.1 ..." text check
-    -- below, so without this, h2 connections (most modern HTTPS traffic)
-    -- got zero benefit from any of the status/content checks in this
-    -- function. This doesn't replace the HTTP/1.x check - it runs in
-    -- addition, since a given payload will only ever match one or the other.
-    if not crec.http2_checked then
-        local is_h2_failure, h2_kind, h2_err = check_http2_frame_failure(payload)
-        if is_h2_failure then
-            crec.http2_checked = true
-            if z2r_metrics_inc then z2r_metrics_inc("h2_err") end
-            DLOG("combined_failure_detector: HTTP/2 " .. h2_kind .. " error=" .. tostring(h2_err) .. " (failure)")
-            return true
-        end
-    end
-
-    -- Any valid HTTP status is transport success; block-page checks below
+    -- Any valid HTTP/1.x status is transport success; block-page checks below
     -- still take priority on the same payload.
+    local http1_status = nil
     if not crec.http_status_checked then
         local is_failure, status_code = check_http_status(payload)
         if status_code then
+            http1_status = status_code
             crec.http_status_checked = true
             if is_failure then
+                crec.fail_reason = "http_err"
                 DLOG("combined_failure_detector: HTTP STATUS " .. status_code .. " (failure)")
                 return true
             else
@@ -647,17 +681,34 @@ local function check_tcp_response_content_failure(payload, crec)
         end
     end
 
-    -- Need at least 50 bytes for content checks
-    if #payload < 50 then
+    local cleartext_http = is_cleartext_http(desync, payload)
+
+    -- Check HTTP/2 frame-level failures ONLY for non-TLS, non-HTTP/1.x cleartext HTTP/2
+    if not crec.http2_checked and not http1_status and cleartext_http then
+        local is_h2_failure, h2_kind, h2_err = check_http2_frame_failure(payload)
+        if is_h2_failure then
+            crec.http2_checked = true
+            crec.fail_reason = "h2_err"
+            if z2r_metrics_inc then z2r_metrics_inc("h2_err") end
+            DLOG("combined_failure_detector: HTTP/2 " .. h2_kind .. " error=" .. tostring(h2_err) .. " (failure)")
+            return true
+        end
+    end
+
+    -- Need at least 50 bytes and cleartext HTTP for HTML/text content checks
+    if #payload < 50 or not cleartext_http then
         return false
     end
+
+    local lower_payload = string.lower(string.sub(payload, 1, math.min(#payload, 16384)))
 
     -- Check for DPI stub markers (fake servers like ov.google.com)
     -- This catches 404/other responses from DPI that masquerade as legitimate servers
     if not crec.dpi_stub_found then
-        local is_stub, marker = check_dpi_stub(payload)
+        local is_stub, marker = check_dpi_stub(payload, lower_payload)
         if is_stub then
             crec.dpi_stub_found = true
+            crec.fail_reason = "dpi_stub"
             if z2r_metrics_inc then z2r_metrics_inc("dpi_stub") end
             DLOG("combined_failure_detector: DPI STUB detected (marker: " .. marker .. ")")
             return true
@@ -666,9 +717,10 @@ local function check_tcp_response_content_failure(payload, crec)
 
     -- Check for block page markers in first 16KB
     if not crec.block_page_found then
-        local is_block, marker = check_block_page(payload)
+        local is_block, marker = check_block_page(payload, lower_payload)
         if is_block then
             crec.block_page_found = true
+            crec.fail_reason = "block_page"
             if z2r_metrics_inc then z2r_metrics_inc("block_page") end
             DLOG("combined_failure_detector: BLOCK PAGE detected (marker: " .. marker .. ")")
             return true
@@ -678,9 +730,10 @@ local function check_tcp_response_content_failure(payload, crec)
     -- Check for default page content in HTTP response
     -- Only mark failure once per connection to avoid spam
     if not crec.default_page_found then
-        local is_default, marker = check_default_page(payload)
+        local is_default, marker = check_default_page(payload, lower_payload)
         if is_default then
             crec.default_page_found = true
+            crec.fail_reason = "default_page"
             DLOG("combined_failure_detector: DEFAULT PAGE detected (marker: " .. marker .. ")")
             return true
         end
@@ -695,23 +748,29 @@ end
 function combined_failure_detector(desync, crec)
     if crec.nocheck then return false end
 
-    -- First, call standard failure detector for RST/retrans/redirect
-    if standard_failure_detector(desync, crec) then
-        return true
-    end
+    if not crec.validated_success then
+        -- First, call standard failure detector for RST/retrans/redirect
+        if standard_failure_detector(desync, crec) then
+            crec.fail_reason = (desync.dis and desync.dis.tcp and bitand(desync.dis.tcp.th_flags or 0, TH_RST) ~= 0) and "rst" or "retrans"
+            return true
+        end
 
-    if check_early_client_tls_abort(desync, crec) then
-        crec.tls_handshake_failure = true
-        return true
-    end
+        if check_early_client_tls_abort(desync, crec) then
+            crec.tls_handshake_failure = true
+            crec.fail_reason = "tls_abort"
+            return true
+        end
 
-    if check_connection_stall(desync, crec) then
-        return true
-    end
+        if check_connection_stall(desync, crec) then
+            crec.fail_reason = "stall"
+            return true
+        end
 
-    if check_extended_rst(desync, crec) then
-        crec.tls_handshake_failure = true
-        return true
+        if check_extended_rst(desync, crec) then
+            crec.tls_handshake_failure = true
+            crec.fail_reason = "rst"
+            return true
+        end
     end
 
     -- Additional checks for responses only (incoming packets)
@@ -730,7 +789,13 @@ function combined_failure_detector(desync, crec)
         return false
     end
 
-    return check_tcp_response_content_failure(payload, crec)
+    local failed = check_tcp_response_content_failure(desync, payload, crec)
+    if not failed then
+        local in_pcnt = desync.track.pos and desync.track.pos.reverse and desync.track.pos.reverse.pcounter
+        crec._fail_checked_in_pcnt = in_pcnt
+        crec._fail_checked_payload = payload
+    end
+    return failed
 end
 
 -- ==================== TCP success/failure content checks ====================
@@ -744,50 +809,57 @@ local function check_tcp_success(desync, crec)
     end
 
     local payload = desync.dis.payload
+    local in_pcnt = desync.track.pos and desync.track.pos.reverse and desync.track.pos.reverse.pcounter
+    local already_checked = (payload ~= nil) and (crec._fail_checked_payload == payload) and (in_pcnt == nil or crec._fail_checked_in_pcnt == in_pcnt)
+    local is_tls = is_tls_traffic(desync, payload)
 
-    -- Check TLS Alert FIRST - if we get TLS Alert, this is NOT a success
-    if payload and #payload >= 7 then
-        local is_alert, alert_level, alert_desc = check_tls_alert(payload)
-        if is_alert then
-            crec.tls_alert_detected = true
-            local level_str = alert_level == 2 and "FATAL" or (alert_level == 1 and "WARNING" or "UNKNOWN")
-            DLOG("combined_success_detector: TLS ALERT " .. level_str .. " desc=" .. tostring(alert_desc) .. " - NOT SUCCESS")
-            return false
-        end
-    end
-
-    -- Check HTTP/2 frame-level failures - if GOAWAY/RST_STREAM with
-    -- error, this is NOT a success (mirrors the HTTP/1.x check below,
-    -- but for h2 responses which never match "HTTP/1.1 ..." text)
-    if payload and #payload >= 9 then
-        local is_h2_failure, h2_kind, h2_err = check_http2_frame_failure(payload)
-        if is_h2_failure then
-            crec.http2_failure_detected = true
-            DLOG("combined_success_detector: HTTP/2 " .. h2_kind .. " error=" .. tostring(h2_err) .. " - NOT SUCCESS")
-            return false
-        end
-    end
-
-    -- Check for DPI stub markers - if found, NOT a success
-    if payload and #payload >= 50 then
-        local is_stub, marker = check_dpi_stub(payload)
-        if is_stub then
-            crec.dpi_stub_detected = true
-            DLOG("combined_success_detector: DPI STUB (" .. marker .. ") - NOT SUCCESS")
-            return false
+    if not already_checked then
+        -- Check TLS Alert FIRST - if we get TLS Alert, this is NOT a success
+        if payload and #payload >= 7 then
+            local is_alert, alert_level, alert_desc = check_tls_alert(payload)
+            if is_alert then
+                crec.tls_alert_detected = true
+                local level_str = alert_level == 2 and "FATAL" or (alert_level == 1 and "WARNING" or "UNKNOWN")
+                DLOG("combined_success_detector: TLS ALERT " .. level_str .. " desc=" .. tostring(alert_desc) .. " - NOT SUCCESS")
+                return false
+            end
         end
 
-        local is_block, block_marker = check_block_page(payload)
-        if is_block then
-            crec.block_page_detected = true
-            DLOG("combined_success_detector: BLOCK PAGE (" .. block_marker .. ") - NOT SUCCESS")
-            return false
+        if not is_tls and is_cleartext_http(desync, payload) then
+            local is_http1 = payload and #payload >= 8 and (string.sub(payload, 1, 8) == "HTTP/1.1" or string.sub(payload, 1, 8) == "HTTP/1.0")
+            -- Check HTTP/2 frame-level failures ONLY for cleartext non-HTTP/1.x
+            if payload and #payload >= 9 and not is_http1 then
+                local is_h2_failure, h2_kind, h2_err = check_http2_frame_failure(payload)
+                if is_h2_failure then
+                    crec.http2_failure_detected = true
+                    DLOG("combined_success_detector: HTTP/2 " .. h2_kind .. " error=" .. tostring(h2_err) .. " - NOT SUCCESS")
+                    return false
+                end
+            end
+
+            -- Check for DPI stub / block page markers (single lowercasing)
+            if payload and #payload >= 50 then
+                local lower_payload = string.lower(string.sub(payload, 1, math.min(#payload, 16384)))
+                local is_stub, marker = check_dpi_stub(payload, lower_payload)
+                if is_stub then
+                    crec.dpi_stub_detected = true
+                    DLOG("combined_success_detector: DPI STUB (" .. marker .. ") - NOT SUCCESS")
+                    return false
+                end
+
+                local is_block, block_marker = check_block_page(payload, lower_payload)
+                if is_block then
+                    crec.block_page_detected = true
+                    DLOG("combined_success_detector: BLOCK PAGE (" .. block_marker .. ") - NOT SUCCESS")
+                    return false
+                end
+            end
         end
     end
 
     -- A valid HTTP response is a validated transport success, after the
     -- content checks above have ruled out known DPI/block responses.
-    if payload and #payload >= 12 then
+    if payload and #payload >= 12 and not is_tls then
         local _, status_code = check_http_status(payload)
         if status_code then
             crec.http_status_validated = true
@@ -1301,48 +1373,12 @@ local function count_strategies(hrec, plan)
     hrec.ctstrategy = n
 end
 
--- Logs a strategy switch to a small rotating RAM-disk file (last 3 entries).
--- Hoisted out of circular_quality (which runs per-packet) so this closure
--- isn't reallocated on every packet even when no switch happened - only the
--- rare "strategy actually changed" path calls it.
-local function log_strategy_switch(desync, from_strat, to_strat)
-    local path = "/tmp/strategy_switches.log"
-
-    local askey = desync.arg and desync.arg.key or desync.func_instance or "unknown"
-    local host = (desync.track and desync.track.hostname) or "unknown"
-    local ts = os.date("%Y-%m-%d %H:%M:%S")
-    local line = string.format("%s\tprofile=%s\thost=%s\t%s->%s\n", ts, askey, host, tostring(from_strat), tostring(to_strat))
-
-    local existing = {}
-    local f = io.open(path, "r")
-    if f then
-        for l in f:lines() do
-            if l and l ~= "" then
-                table.insert(existing, l)
-            end
-        end
-        f:close()
-    end
-
-    local tmp_path = path .. ".tmp"
-    local out = io.open(tmp_path, "w")
-    if not out then return end
-    local start = math.max(#existing - 1, 1)
-    for i = start, #existing do
-        out:write(existing[i], "\n")
-    end
-    out:write(line)
-    out:close()
-    if not os.rename(tmp_path, path) then
-        os.remove(tmp_path)
-    end
-end
-
 -- Optional asynchronous TLS validator. Packet handling only writes/reads
 -- small files and starts the configured worker in the background; curl runs
 -- exclusively in strategy-validator.sh.
 local VALIDATOR_REQUEST_PREFIX = "/tmp/z2r-strategy-validation/request."
 local VALIDATOR_RESULT_PREFIX = "/tmp/z2r-strategy-validation/result."
+local VALIDATOR_PATH_CACHE = {}
 local validator_seq = 0
 
 local function validator_token(value)
@@ -1356,12 +1392,24 @@ local function validator_hostname(value)
 end
 
 local function validator_path(value)
-    return type(value) == "string" and value:match("^/[A-Za-z0-9_./%-]+$") and
-           not value:find("..", 1, true) and value or nil
+    if type(value) ~= "string" or value == "" then return nil end
+    local cached = VALIDATOR_PATH_CACHE[value]
+    if cached ~= nil then
+        return cached or nil
+    end
+    local ok = value:match("^/[A-Za-z0-9_./%-]+$") and not value:find("..", 1, true)
+    VALIDATOR_PATH_CACHE[value] = ok and value or false
+    return ok and value or nil
 end
 
 local function validator_clear(hrec)
     hrec.validator_pending = nil
+end
+
+local function emit_auto_metric(askey, hostkey, strategy, event, next_strategy, reason)
+    if not z2r_metrics_auto or not hostkey then return end
+    local pnum = tonumber(tostring(askey or ""):match("(%d+)")) or 0
+    z2r_metrics_auto(hostkey, pnum, tonumber(strategy) or 0, event, tonumber(next_strategy) or 0, reason or "")
 end
 
 local function validator_poll(hrec, desync, hostkey)
@@ -1369,11 +1417,15 @@ local function validator_poll(hrec, desync, hostkey)
     if not pending then return end
 
     local now = os.time()
+    if pending.last_poll == now then return end
+    pending.last_poll = now
+
     local result_path = VALIDATOR_RESULT_PREFIX .. pending.id
     local f = io.open(result_path, "r")
     if not f then
         if now >= pending.deadline then
             DLOG("circular_quality: validator timeout id=" .. pending.id .. " host=" .. pending.hostkey)
+            emit_auto_metric(pending.slm_askey, pending.hostkey, pending.strategy, "validate_timeout", 0, "timeout")
             os.remove(VALIDATOR_REQUEST_PREFIX .. pending.id)
             os.remove(VALIDATOR_RESULT_PREFIX .. pending.id)
             validator_clear(hrec)
@@ -1402,6 +1454,9 @@ local function validator_poll(hrec, desync, hostkey)
     if status == "OK" then
         if slm_commit_auto_lock(slm_askey, hostkey, strategy, "validator", scope) then
             hrec.nstrategy = strategy
+            hrec.direct_reprobe_steps = 0
+            hrec.direct_resume_strategy = nil
+            emit_auto_metric(slm_askey, hostkey, strategy, "validate_ok", 0, "locked")
             DLOG("circular_quality: validator OK " .. hostkey .. " -> strategy " .. strategy)
         end
     elseif status == "FAIL" then
@@ -1414,7 +1469,10 @@ local function validator_poll(hrec, desync, hostkey)
             if not slm_is_blocked(slm_askey, hostkey, next_strategy, scope) then break end
         end
         hrec.nstrategy = next_strategy
+        emit_auto_metric(slm_askey, hostkey, strategy, "validate_fail", next_strategy, "probe_fail")
     else
+        hrec.validator_hostname = nil
+        emit_auto_metric(slm_askey, hostkey, strategy, "validate_err", 0, "retry")
         DLOG("circular_quality: validator " .. status .. " id=" .. id .. ", retry allowed")
     end
 end
@@ -1446,6 +1504,7 @@ local function validator_enqueue(hrec, desync, hostkey, strategy)
         slm_askey = slm_askey, scope = scope,
         deadline = os.time() + 30,
     }
+    emit_auto_metric(slm_askey, hostkey, strategy, "validate_start", 0, "https_probe")
     DLOG("circular_quality: validator request id=" .. id .. " host=" .. hostkey .. " strategy=" .. strategy)
     return true
 end
@@ -1610,11 +1669,17 @@ function circular_quality(ctx, desync)
             if z2r_metrics_domain then
                 z2r_metrics_domain(desync, manual_host, pnum, qproto, manual_locked, "desync", "ok", "domain")
             end
+            if (not desync.outgoing and desync.arg.allow_in_desync ~= "1") or (tcp and (not payload or #payload == 0)) then
+                if desync.plan then plan_clear(desync) end
+                return VERDICT_PASS
+            end
             local verdict = VERDICT_PASS
+            local target_str = tostring(manual_locked)
             while true do
                 local instance = plan_instance_pop(desync)
                 if not instance then break end
-                if instance.arg.strategy and tonumber(instance.arg.strategy) == manual_locked then
+                local strat_arg = instance.arg.strategy
+                if strat_arg and (strat_arg == target_str or tonumber(strat_arg) == manual_locked) then
                     verdict = blob_override_execute(desync, verdict, instance, desync.arg.key)
                 end
             end
@@ -1625,30 +1690,62 @@ function circular_quality(ctx, desync)
     local skip_pass = false
 
     if not hrec.nstrategy then
-        -- Seed priority for profile 2: transfer (most common sn lock) → default_strategy
-        -- → profile lock from locked.tsv → 1.
         local seed = nil
         local askey_seed = tostring(desync.arg and desync.arg.key or "")
-        if askey_seed == "2" and type(slm_transfer_seed) == "function" then
-            local transfer, transfer_n = slm_transfer_seed(askey_seed, scope)
-            if transfer and transfer_n and transfer_n >= 1 then
-                seed = transfer
-                DLOG("circular_quality: transfer seed strategy " .. seed .. " (n=" .. transfer_n .. ")")
+        local function seed_usable(cand)
+            if not cand or cand < 1 then return false end
+            if hrec.ctstrategy and cand > hrec.ctstrategy then return false end
+            if hostkey and type(slm_is_blocked) == "function" and slm_is_blocked(askey_seed, hostkey, cand, scope) then
+                return false
+            end
+            return true
+        end
+
+        if askey_seed == "2" then
+            -- Profile 2: transfer (most common sn lock) -> default_strategy -> profile lock -> 1.
+            if type(slm_transfer_seed) == "function" then
+                local transfer, transfer_n = slm_transfer_seed(askey_seed, scope)
+                if transfer_n and transfer_n >= 1 and seed_usable(transfer) then
+                    seed = transfer
+                    DLOG("circular_quality: transfer seed strategy " .. seed .. " (n=" .. transfer_n .. ")")
+                end
+            end
+            if not seed then
+                local def_s = tonumber(desync.arg and desync.arg.default_strategy)
+                if seed_usable(def_s) then seed = def_s end
+            end
+            if not seed and type(locked_strategy_for_profile) == "function" then
+                local proto = type(desync_proto) == "function" and desync_proto(desync) or "tls"
+                local prof_s = locked_strategy_for_profile(askey_seed, proto, scope)
+                if seed_usable(prof_s) then seed = prof_s end
+            end
+        else
+            -- Profiles 1, 3, 4, 9, etc.: explicit default_strategy -> direct_first (#0) -> 1.
+            local def_s = tonumber(desync.arg and desync.arg.default_strategy)
+            if seed_usable(def_s) then
+                seed = def_s
+            elseif desync.arg and desync.arg.direct_first == "1" then
+                if not (hostkey and type(slm_is_blocked) == "function" and slm_is_blocked(askey_seed, hostkey, 0, scope)) then
+                    seed = 0
+                end
             end
         end
-        if not seed or seed < 1 then
-            seed = tonumber(desync.arg and desync.arg.default_strategy)
-        end
-        if (not seed or seed < 1) and type(locked_strategy_for_profile) == "function" then
-            local proto = type(desync_proto) == "function" and desync_proto(desync) or "tls"
-            seed = locked_strategy_for_profile(tostring(desync.arg and desync.arg.key or ""), proto, scope)
-        end
-        if seed and seed >= 1 and (not hrec.ctstrategy or seed <= hrec.ctstrategy) then
+
+        if seed then
             DLOG("circular_quality: start from seed strategy " .. seed)
             hrec.nstrategy = seed
         else
-            DLOG("circular_quality: start from strategy 1")
-            hrec.nstrategy = 1
+            local fallback_start = 1
+            if hrec.ctstrategy and hostkey and type(slm_is_blocked) == "function" then
+                for cand = 1, hrec.ctstrategy do
+                    if not slm_is_blocked(askey_seed, hostkey, cand, scope) then
+                        fallback_start = cand
+                        break
+                    end
+                end
+            end
+            DLOG("circular_quality: start from strategy " .. fallback_start)
+            hrec.nstrategy = fallback_start
         end
         hrec.gv_seed_strategy = hrec.nstrategy
     end
@@ -1684,6 +1781,9 @@ function circular_quality(ctx, desync)
 
     -- Check if we should use locked strategy
     local locked = slm_get_locked(desync.arg.key, hostkey, scope)
+    if locked == 0 and (not desync.arg or desync.arg.direct_first ~= "1") then
+        locked = nil
+    end
     if locked then
         -- BLOCKED: If locked strategy is marked as blocked by user, reset and re-learn
         if slm_is_blocked(desync.arg.key, hostkey, locked, scope) then
@@ -1699,6 +1799,7 @@ function circular_quality(ctx, desync)
             hrec.nstrategy = next_strat
             -- Reset quality tracking so it can find a better strategy
             slm_reset(desync.arg.key, hostkey, scope)
+            emit_auto_metric(desync.arg.key, hostkey, locked, "blocked_skip", next_strat, "blocked")
         else
             -- Use locked strategy
             hrec.nstrategy = locked
@@ -1728,33 +1829,54 @@ function circular_quality(ctx, desync)
                      " strat=" .. tostring(locked) .. " (keep lock; prefer WSSIZE/ipset)")
             elseif is_failure and not crec.locked_failure_recorded then
                 crec.locked_failure_recorded = true
-                hrec.locked_fail_count = (hrec.locked_fail_count or 0) + 1
-                slm_record_result(desync.arg.key, hostkey, locked, false, scope)
-                DLOG("circular_quality: LOCKED strat " .. locked .. " FAIL #" .. hrec.locked_fail_count .. "/" .. unlock_fails .. " for " .. (hostkey or "?"))
+                local now_ts = os.time()
+                local fail_window = tonumber(desync.arg.time) or 120
+                local fail_cooldown = tonumber(desync.arg.unlock_cooldown) or 2
+                if (hrec.locked_fail_count or 0) > 0 and hrec.locked_fail_last_ts and (now_ts - hrec.locked_fail_last_ts) < fail_cooldown then
+                    DLOG("circular_quality: LOCKED strat " .. locked .. " FAIL burst-debounced for " .. (hostkey or "?"))
+                else
+                    if (hrec.locked_fail_count or 0) == 0 or not hrec.locked_fail_ts or (now_ts - hrec.locked_fail_ts) > fail_window then
+                        hrec.locked_fail_count = 0
+                        hrec.locked_fail_ts = now_ts
+                    end
+                    hrec.locked_fail_last_ts = now_ts
+                    hrec.locked_fail_count = hrec.locked_fail_count + 1
+                    slm_record_result(desync.arg.key, hostkey, locked, false, scope)
+                    DLOG("circular_quality: LOCKED strat " .. locked .. " FAIL #" .. hrec.locked_fail_count .. "/" .. unlock_fails .. " for " .. (hostkey or "?"))
 
-                if hrec.locked_fail_count >= unlock_fails then
-                    -- Check if this is a user lock (protected from auto-unlock)
-                    if slm_is_user_lock(desync.arg.key, hostkey, scope) then
-                        -- User lock: do NOT reset, just log and clear fail counter
-                        DLOG("circular_quality: USER LOCK protected for " .. (hostkey or "?") .. ", skipping auto-unlock (fails=" .. hrec.locked_fail_count .. ")")
-                        hrec.locked_fail_count = 0
-                    else
-                        -- Auto lock: reset and re-learn as usual
-                        DLOG("circular_quality: AUTO-UNLOCK " .. (hostkey or "?") .. " after " .. hrec.locked_fail_count .. " consecutive fails")
-                        slm_reset(desync.arg.key, hostkey, scope)  -- This clears locked_strategy
-                        hrec.locked_fail_count = 0
-                        -- Start from next strategy (skip the failing one initially)
-                        hrec.nstrategy = (locked % hrec.ctstrategy) + 1
+                    if hrec.locked_fail_count >= unlock_fails then
+                        -- Check if this is a user lock (protected from auto-unlock)
+                        if slm_is_user_lock(desync.arg.key, hostkey, scope) then
+                            -- User lock: do NOT reset, just log and clear fail counter
+                            DLOG("circular_quality: USER LOCK protected for " .. (hostkey or "?") .. ", skipping auto-unlock (fails=" .. hrec.locked_fail_count .. ")")
+                            hrec.locked_fail_count = 0
+                            hrec.locked_fail_ts = nil
+                            hrec.locked_fail_last_ts = nil
+                        else
+                            -- Auto lock: reset and re-learn as usual
+                            DLOG("circular_quality: AUTO-UNLOCK " .. (hostkey or "?") .. " after " .. hrec.locked_fail_count .. " consecutive fails")
+                            slm_reset(desync.arg.key, hostkey, scope)  -- This clears locked_strategy
+                            hrec.locked_fail_count = 0
+                            hrec.locked_fail_ts = nil
+                            hrec.locked_fail_last_ts = nil
+                            hrec.direct_reprobe_steps = 0
+                            hrec.direct_resume_strategy = nil
+                            -- Start from next strategy (skip the failing one initially)
+                            hrec.nstrategy = (locked % hrec.ctstrategy) + 1
+                            emit_auto_metric(desync.arg.key, hostkey, locked, "unlock", hrec.nstrategy, crec.fail_reason or "fail")
+                        end
                     end
                 end
 
-            elseif is_success and (not crec.provisional_success or crec.validated_success) and not crec.locked_success_recorded and not crec.locked_failure_recorded then
+            elseif is_success and (locked == 0 or not crec.provisional_success or crec.validated_success) and not crec.locked_success_recorded and not crec.locked_failure_recorded then
                 crec.locked_success_recorded = true
                 -- Success resets fail counter
                 if hrec.locked_fail_count and hrec.locked_fail_count > 0 then
                     DLOG("circular_quality: LOCKED strat " .. locked .. " SUCCESS, reset fail counter (was " .. hrec.locked_fail_count .. ")")
                 end
                 hrec.locked_fail_count = 0
+                hrec.locked_fail_ts = nil
+                hrec.locked_fail_last_ts = nil
                 slm_record_result(desync.arg.key, hostkey, locked, true, scope)
             end
 
@@ -1762,6 +1884,34 @@ function circular_quality(ctx, desync)
         end
     else
         -- Not locked yet - normal rotation with quality tracking
+
+        -- If current active strategy was excluded by user (SLM_USER_BLOCKED), switch immediately
+        if hrec.nstrategy ~= nil and type(slm_is_blocked) == "function" and slm_is_blocked(desync.arg.key, hostkey, hrec.nstrategy, scope) then
+            local prev_strat = hrec.nstrategy
+            local total_strat = tonumber(hrec.ctstrategy) or 1
+            if total_strat < 1 then total_strat = 1 end
+            local next_strat = prev_strat
+            local found_allowed = false
+            for _ = 1, total_strat do
+                next_strat = (next_strat % total_strat) + 1
+                if not slm_is_blocked(desync.arg.key, hostkey, next_strat, scope) then
+                    found_allowed = true
+                    break
+                end
+            end
+            if found_allowed and next_strat ~= prev_strat then
+                hrec.nstrategy = next_strat
+                automate_failure_counter_reset(hrec)
+                if type(slm_reset) == "function" then
+                    slm_reset(desync.arg.key, hostkey, scope)
+                end
+                hrec.cq_direct_attempts = nil
+                if emit_auto_metric then
+                    emit_auto_metric(desync.arg.key, hostkey, prev_strat, "blocked_skip", next_strat, "blocked")
+                end
+                DLOG("circular_quality: user-blocked strategy " .. tostring(prev_strat) .. " -> skipping to " .. tostring(next_strat))
+            end
+        end
 
         -- If failure detected - override any previous success marking
         if is_failure then
@@ -1816,21 +1966,64 @@ function circular_quality(ctx, desync)
                 crec.quality_failure_recorded = true
                 slm_record_result(desync.arg.key, hostkey, hrec.nstrategy, false, scope)
 
-                local fails = tonumber(desync.arg.fails) or 1
+                local fails
+                if hrec.nstrategy == 0 then
+                    fails = (crec.fail_reason == "retrans" or crec.fail_reason == "stall") and 2 or 1
+                else
+                    fails = tonumber(desync.arg.fails) or 1
+                end
                 local maxtime = tonumber(desync.arg.time) or 60
                 if automate_failure_counter(hrec, crec, fails, maxtime) then
-                    -- Rotate to next strategy, skipping blocked ones
+                    local function next_unblocked_bypass(from_strat)
+                        local cand = from_strat
+                        local rot_steps = 0
+                        repeat
+                            cand = (cand % hrec.ctstrategy) + 1
+                            rot_steps = rot_steps + 1
+                            if slm_is_blocked(desync.arg.key, hostkey, cand, scope) then
+                                DLOG("circular_quality: skipping BLOCKED strategy " .. cand)
+                            else
+                                return cand
+                            end
+                        until cand == from_strat or rot_steps >= hrec.ctstrategy  -- Prevent infinite loop
+                        return cand
+                    end
+
+                    -- Rotate to next strategy, skipping blocked ones and reprobing #0 periodically
                     local start_strat = hrec.nstrategy
-                    repeat
-                        hrec.nstrategy = (hrec.nstrategy % hrec.ctstrategy) + 1
-                        -- Skip blocked strategies for this client scope
-                        if slm_is_blocked(desync.arg.key, hostkey, hrec.nstrategy, scope) then
-                            DLOG("circular_quality: skipping BLOCKED strategy " .. hrec.nstrategy)
+                    local direct_enabled = desync.arg and desync.arg.direct_first == "1" and
+                        not (hostkey and type(slm_is_blocked) == "function" and slm_is_blocked(desync.arg.key, hostkey, 0, scope))
+                    local direct_reprobe = tonumber(desync.arg and desync.arg.direct_reprobe) or 4
+
+                    if start_strat == 0 then
+                        local resume = hrec.direct_resume_strategy
+                        hrec.direct_resume_strategy = nil
+                        if resume and resume >= 1 and resume <= hrec.ctstrategy then
+                            if slm_is_blocked(desync.arg.key, hostkey, resume, scope) then
+                                hrec.nstrategy = next_unblocked_bypass(resume)
+                            else
+                                hrec.nstrategy = resume
+                            end
                         else
-                            break
+                            hrec.nstrategy = next_unblocked_bypass(0)
                         end
-                    until hrec.nstrategy == start_strat  -- Prevent infinite loop
+                    else
+                        local next_bypass = next_unblocked_bypass(start_strat)
+                        if direct_enabled and direct_reprobe > 0 then
+                            hrec.direct_reprobe_steps = (hrec.direct_reprobe_steps or 0) + 1
+                            if hrec.direct_reprobe_steps >= direct_reprobe then
+                                hrec.direct_reprobe_steps = 0
+                                hrec.direct_resume_strategy = next_bypass
+                                hrec.nstrategy = 0
+                            else
+                                hrec.nstrategy = next_bypass
+                            end
+                        else
+                            hrec.nstrategy = next_bypass
+                        end
+                    end
                     DLOG("circular_quality: rotate to strategy " .. hrec.nstrategy .. " [" .. slm_get_stats(desync.arg.key, hostkey, scope) .. "]")
+                    emit_auto_metric(desync.arg.key, hostkey, start_strat, "rotate", hrec.nstrategy, crec.fail_reason or "fail")
                     -- Полный круг без лока на профиле 2 → смена TLS blob профиля (throttle).
                     if askey_str == "2" and hrec.nstrategy == (hrec.gv_seed_strategy or start_strat) then
                         hrec.gv_full_cycles = (hrec.gv_full_cycles or 0) + 1
@@ -1842,6 +2035,8 @@ function circular_quality(ctx, desync)
                             end
                         end
                     end
+                else
+                    emit_auto_metric(desync.arg.key, hostkey, hrec.nstrategy, "fail", 0, crec.fail_reason or "fail")
                 end
             end
             end -- not gv_stall
@@ -1879,6 +2074,9 @@ function circular_quality(ctx, desync)
                     if should_lock_now then
                         DLOG("circular_quality: LOCKED on strategy " .. lock_strat .. " [" .. slm_get_stats(desync.arg.key, hostkey, scope) .. "]")
                         hrec.nstrategy = lock_strat
+                        hrec.direct_reprobe_steps = 0
+                        hrec.direct_resume_strategy = nil
+                        emit_auto_metric(desync.arg.key, hostkey, lock_strat, "lock", 0, (lock_strat == 0) and "direct" or "quality")
                     end
                 end
             end
@@ -1890,7 +2088,15 @@ function circular_quality(ctx, desync)
                 local eligible, candidate = slm_should_lock(desync.arg.key, hostkey, desync.arg, scope)
                 crec.quality_validator_checked = true
                 if eligible and candidate == hrec.nstrategy then
-                    validator_enqueue(hrec, desync, hostkey, candidate)
+                    if candidate == 0 then
+                        if slm_commit_auto_lock(desync.arg.key, hostkey, 0, "direct", scope) then
+                            hrec.direct_reprobe_steps = 0
+                            hrec.direct_resume_strategy = nil
+                            emit_auto_metric(desync.arg.key, hostkey, 0, "lock", 0, "direct")
+                        end
+                    else
+                        validator_enqueue(hrec, desync, hostkey, candidate)
+                    end
                 end
             end
         end
@@ -1901,19 +2107,25 @@ function circular_quality(ctx, desync)
     if z2r_metrics_domain then
         local pnum = tonumber(tostring(desync.arg and desync.arg.key or ""):match("(%d+)")) or 0
         local lock_source = (askey_now == "2" and locked) and "pop" or "auto"
-        z2r_metrics_domain(desync, hostkey, pnum, desync.l7proto, hrec.nstrategy, "desync", "ok", lock_source)
+        local d_action = (hrec.nstrategy == 0) and "direct" or "desync"
+        z2r_metrics_domain(desync, hostkey, pnum, desync.l7proto, hrec.nstrategy, d_action, "ok", lock_source)
     end
-    -- Log strategy switches to RAM file (last 3 entries)
     if hrec._last_strategy and hrec._last_strategy ~= hrec.nstrategy then
         if z2r_metrics_inc then z2r_metrics_inc("auto_rotations") end
-        log_strategy_switch(desync, hrec._last_strategy, hrec.nstrategy)
     end
     hrec._last_strategy = hrec.nstrategy
+    if hrec.nstrategy == 0 or (not desync.outgoing and desync.arg.allow_in_desync ~= "1") or (tcp and (not payload or #payload == 0)) then
+        if desync.plan then plan_clear(desync) end
+        return VERDICT_PASS
+    end
     local verdict = VERDICT_PASS
+    local target_strat = hrec.nstrategy
+    local target_str = tostring(target_strat)
     while true do
         local instance = plan_instance_pop(desync)
         if not instance then break end
-        if instance.arg.strategy and tonumber(instance.arg.strategy)==hrec.nstrategy then
+        local strat_arg = instance.arg.strategy
+        if strat_arg and (strat_arg == target_str or tonumber(strat_arg) == target_strat) then
             verdict = blob_override_execute(desync, verdict, instance, desync.arg.key)
         end
     end

@@ -191,9 +191,17 @@ export const applySetting = {
   udp_games_state: (enabled: boolean) =>
     api<ApplyResult>('/api/settings',
       formBody({ setting: 'udp_games_state', value: enabled ? '1' : '0' })),
-  mode_state: (postKey: string, enabled: boolean) =>
+  mode_state: (postKey: string, enabled: boolean, extra?: Record<string, string>) =>
     api<ApplyResult>('/api/settings',
-      formBody({ setting: postKey, value: enabled ? '1' : '0' })),
+      formBody({ setting: postKey, value: enabled ? '1' : '0', ...(extra || {}) })),
+  auto_mode_profiles: (profiles: number[]) =>
+    api<ApplyResult & { profiles?: number[]; active_profiles?: number[]; enabled?: boolean }>(
+      '/api/settings',
+      formBody({ setting: 'auto_mode_profiles', profiles: profiles.join(',') })),
+  auto_mode_direct: (enabled: boolean) =>
+    api<ApplyResult & { enabled?: boolean; direct_check?: boolean; profiles?: number[]; active_profiles?: number[] }>(
+      '/api/settings',
+      formBody({ setting: 'auto_mode_direct', value: enabled ? '1' : '0' })),
   ports_add: (proto: string, value: string) =>
     api<ApplyResult & { added: number }>('/api/settings',
       formBody({ setting: 'ports_add', proto, value })),
@@ -400,6 +408,40 @@ export const blockcheck = {
   install: () =>
     api<BlockcheckInstallResult>('/api/blockcheck', formBody({ action: 'install' })),
   download: () => downloadBlob('/api/blockcheck?action=download', 'blockcheck2_summary.txt'),
+}
+
+export const autorotation = {
+  status: (touch = true, signal?: AbortSignal) =>
+    api<import('./types').AutorotationPayload>(`/api/autorotation?touch=${touch ? '1' : '0'}`, { signal }),
+  removeLock: (askey: string, scope: string, host: string) =>
+    api<{ ok: boolean; removed: boolean }>('/api/autorotation', formBody({
+      action: 'remove_lock',
+      askey,
+      scope,
+      host,
+    })),
+  clearLocks: (askey = '', scope = '') =>
+    api<{ ok: boolean; removed: number }>('/api/autorotation', formBody({
+      action: 'clear_locks',
+      askey,
+      scope,
+    })),
+  blockStrategy: (askey: string, host: string, strategy: number, scope = 'default') =>
+    api<{ ok: boolean; removed: boolean }>('/api/autorotation', formBody({
+      action: 'block_strategy',
+      askey,
+      host,
+      strategy: String(strategy),
+      scope,
+    })),
+  clearBlocks: (askey = '', scope = '', host = '', strategy?: number) =>
+    api<{ ok: boolean; removed: number }>('/api/autorotation', formBody({
+      action: 'clear_blocks',
+      askey,
+      scope,
+      host,
+      ...(strategy !== undefined ? { strategy: String(strategy) } : {}),
+    })),
 }
 
 export type { ProfileInfo, PortInfo }
